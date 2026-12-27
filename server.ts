@@ -148,6 +148,36 @@ app.route("/api/keys", apikeyRoutes(db))
 app.route("/api/models", modelRoutes(db))
 app.route("/api/autopilot", autopilotRoutes(db))
 
+// ---------- CORS for the /v1 surface ----------
+// Browser-based clients (e.g. router dashboards served on another localhost port)
+// hit /v1 cross-origin and need preflight answers with the right headers —
+// without them every request is blocked before it ever reaches the handler,
+// which clients report as an unhelpful "Invalid". The dashboard (/api) stays
+// same-origin and needs none of this.
+app.use("/v1/*", async (c, next) => {
+  if (c.req.method === "OPTIONS") {
+    const pre = c.req.header("origin")
+    if (pre) {
+      c.header("Access-Control-Allow-Origin", pre)
+      c.header("Vary", "Origin")
+      c.header("Access-Control-Allow-Credentials", "true")
+    }
+    c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    c.header("Access-Control-Allow-Headers", "authorization, content-type, x-api-key")
+    c.header("Access-Control-Max-Age", "86400")
+    return c.body(null, 204)
+  }
+  await next()
+  // Set CORS headers on the finalized response (handler Responses don't
+  // inherit headers set before next()).
+  const origin = c.req.header("origin")
+  if (origin && c.res) {
+    c.res.headers.set("Access-Control-Allow-Origin", origin)
+    c.res.headers.append("Vary", "Origin")
+    c.res.headers.set("Access-Control-Allow-Credentials", "true")
+  }
+})
+
 // OpenAI-compatible /v1 surface — point any OpenAI SDK / opencode client here.
 app.route("/v1", openaiRoutes(db))
 
