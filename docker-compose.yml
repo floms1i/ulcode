@@ -14,8 +14,12 @@ services:
     cpus: 0.5
     environment:
       EGRESS_PORT: "28090"
-    ports:
-      - "28090:28090"
+      EGRESS_HOST: "0.0.0.0"
+      # Shared secret required by /fetch and /ip. Keep it in .env (see README).
+      ULCODE_EGRESS_TOKEN: "${ULCODE_EGRESS_TOKEN:?set ULCODE_EGRESS_TOKEN in .env or environment}"
+    # Deliberately no host port publishing: only containers on ulcode-net can reach the worker.
+    expose:
+      - "28090"
     networks:
       - ulcode-net
     healthcheck:
@@ -32,15 +36,28 @@ services:
     restart: unless-stopped
     depends_on:
       - egress
+    # Allow the non-root app user to talk to the host Docker socket (group 0 by default on
+    # most hosts; override DOCKER_GID with the socket's group id if it differs).
+    group_add:
+      - "${DOCKER_GID:-0}"
     environment:
       # The app reaches the worker over the internal Docker network, not the host.
       ULCODE_EGRESS_URL: "http://egress:28090"
+      ULCODE_EGRESS_TOKEN: "${ULCODE_EGRESS_TOKEN:?set ULCODE_EGRESS_TOKEN in .env or environment}"
+      ULCODE_BIND: "0.0.0.0"
       ULCODE_DB: "/data/ulcode.sqlite"
       PORT: "20789"
+      # Must match the compose network name so WARP/VPN containers join the egress network.
+      ULCODE_DOCKER_NETWORK: "ulcode_ulcode-net"
     ports:
       - "20789:20789"
     volumes:
       - ulcode-data:/data
+      # Required so the app can manage sibling WARP/VPN containers and read their configs.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${ULCODE_WARP_HOST_DIR:-/root/warp}:/root/warp:ro
+      - ${ULCODE_OVPN_HOST_DIR:-/root/ovpn-jp}:/root/ovpn-jp:ro
+      - ${ULCODE_OVPN_AUTO_HOST_DIR:-/root/ulcode/ovpn-auto}:/root/ulcode/ovpn-auto
     networks:
       - ulcode-net
 
@@ -49,4 +66,5 @@ volumes:
 
 networks:
   ulcode-net:
+    name: ulcode_ulcode-net
     driver: bridge

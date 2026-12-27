@@ -21,12 +21,28 @@ export type QuotaState = "ok" | "limited" | "auth" | "unavailable" | "unknown"
 export { mintSessionId }
 
 /** Classify a chat-completion response into a quota state. */
-export function classify(status: number, body: string): QuotaState {
+export function classify(status: number, body: string | null | undefined): QuotaState {
   if (status === 200) return "ok"
   if (status === 401) return "auth"
   if (status === 429) return "limited"
-  const lower = body.toLowerCase()
-  if (lower.includes("freeusagelimit") || lower.includes("limit") || lower.includes("quota")) return "limited"
+  const lower = typeof body === "string" ? body.toLowerCase() : ""
+  // Only genuine free-tier / rate-limit / exhausted-quota signals count as "limited".
+  // A generic substring like "limit" would misclassify 400 context-length/token-limit errors.
+  if (
+    lower.includes("freeusagelimit") ||
+    lower.includes("free_usage_limit") ||
+    lower.includes("free usage limit") ||
+    lower.includes("quota exceeded") ||
+    lower.includes("quota_exceeded") ||
+    lower.includes("quota exhausted") ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("insufficient quota") ||
+    lower.includes("rate limit") ||
+    lower.includes("ratelimit") ||
+    lower.includes("too many requests")
+  ) {
+    return "limited"
+  }
   if (lower.includes("unavailable") || lower.includes("not found") || status === 404) return "unavailable"
   if (status === 400) return "unavailable"
   return "unknown"

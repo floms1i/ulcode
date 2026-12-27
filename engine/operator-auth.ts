@@ -76,8 +76,17 @@ export function logout(db: Database, token: string | undefined | null): void {
   if (token) db.query(`DELETE FROM operator_sessions WHERE token = ?`).run(token)
 }
 
-/** Change the operator password. Rejects the default and too-short passwords. */
-export function changePassword(db: Database, current: string, next: string): { ok: boolean; error?: string } {
+/**
+ * Change the operator password. Rejects the default and too-short passwords. Invalidates
+ * every other session; `keepToken` (the active change-password session) stays valid so the
+ * user lands back in the dashboard without an unnecessary re-login.
+ */
+export function changePassword(
+  db: Database,
+  current: string,
+  next: string,
+  keepToken?: string | null,
+): { ok: boolean; error?: string } {
   const row = db.query(`SELECT password_hash, salt, must_change FROM operator_auth WHERE id = 1`).get() as
     | { password_hash: string; salt: string; must_change: number }
     | undefined
@@ -90,8 +99,10 @@ export function changePassword(db: Database, current: string, next: string): { o
     hashPassword(next, salt),
     salt,
   )
-  // Invalidate every existing session: a password change means "log everyone out".
-  db.query(`DELETE FROM operator_sessions`).run()
+  // Invalidate every other existing session: a password change logs out stale tokens while
+  // keeping the active session that performed the change.
+  if (keepToken) db.query(`DELETE FROM operator_sessions WHERE token != ?`).run(keepToken)
+  else db.query(`DELETE FROM operator_sessions`).run()
   return { ok: true }
 }
 

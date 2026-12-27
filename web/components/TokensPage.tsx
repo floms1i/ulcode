@@ -23,7 +23,7 @@ export default function TokensPage({ onChanged }: { onChanged: () => void }) {
     load()
   }, [])
 
-  const base = `http://${window.location.host}/v1`
+  const base = `${window.location.origin}/v1`
 
   async function mint() {
     try {
@@ -40,9 +40,12 @@ export default function TokensPage({ onChanged }: { onChanged: () => void }) {
 
   async function toggle(t: AccessTokenRow) {
     setBusy(t.id)
+    setMsg(null)
     try {
       await api.revokeToken(t.id, !t.revoked)
       await load()
+    } catch (err) {
+      setMsg({ text: err instanceof Error ? err.message : String(err), tone: "error" })
     } finally {
       setBusy(null)
     }
@@ -50,10 +53,13 @@ export default function TokensPage({ onChanged }: { onChanged: () => void }) {
 
   async function del(t: AccessTokenRow) {
     setBusy(t.id)
+    setMsg(null)
     try {
       await api.deleteToken(t.id)
       await load()
       onChanged()
+    } catch (err) {
+      setMsg({ text: err instanceof Error ? err.message : String(err), tone: "error" })
     } finally {
       setBusy(null)
     }

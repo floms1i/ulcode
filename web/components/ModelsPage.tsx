@@ -119,6 +119,7 @@ export default function ModelsPage({ summary, onChanged }: Props) {
                       disabled={busy !== null}
                     >
                       <option value="default">default</option>
+                      <option value="off">off</option>
                       <option value="low">low</option>
                       <option value="medium">medium</option>
                       <option value="high">high</option>

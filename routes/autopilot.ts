@@ -4,7 +4,8 @@
  * gateway chat that rotates IP + key automatically on a free-tier limit.
  */
 import { Hono } from "hono"
-import { autopilotStatus, runCycle, smartChat, startAutoPilot, stopAutoPilot } from "../engine/autopilot.ts"
+import { autopilotStatus, clampIntervalMs, runCycle, smartChat, startAutoPilot, stopAutoPilot } from "../engine/autopilot.ts"
+import { jsonObject } from "./body.ts"
 import type { Database } from "bun:sqlite"
 
 export function autopilotRoutes(db: Database): Hono {
@@ -15,8 +16,9 @@ export function autopilotRoutes(db: Database): Hono {
 
   // POST /api/autopilot/start — begin (or resume) the background health loop.
   app.post("/start", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
-    const intervalMs = typeof body.intervalMs === "number" ? body.intervalMs : undefined
+    const body = await jsonObject(c)
+    const intervalMs =
+      typeof body["intervalMs"] === "number" ? clampIntervalMs(body["intervalMs"]) : undefined
     const s = startAutoPilot(db, { intervalMs })
     return c.json({ ok: true, autopilot: s })
   })
@@ -32,14 +34,16 @@ export function autopilotRoutes(db: Database): Hono {
 
   // POST /api/autopilot/chat — one gateway call that auto-rotates IP + key on limit.
   app.post("/chat", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
-    if (!body.model || typeof body.model !== "string") return c.json({ ok: false, error: "model is required" }, 400)
+    const body = await jsonObject(c)
+    if (typeof body["model"] !== "string" || !body["model"]) {
+      return c.json({ ok: false, error: "model is required" }, 400)
+    }
     const result = await smartChat(db, {
-      model: body.model,
-      provider: typeof body.provider === "string" ? body.provider : "opencode",
-      apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
-      maxAttempts: typeof body.maxAttempts === "number" ? body.maxAttempts : undefined,
-      prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+      model: body["model"],
+      provider: typeof body["provider"] === "string" ? body["provider"] : "opencode",
+      apiKey: typeof body["apiKey"] === "string" ? body["apiKey"] : undefined,
+      maxAttempts: typeof body["maxAttempts"] === "number" ? body["maxAttempts"] : undefined,
+      prompt: typeof body["prompt"] === "string" ? body["prompt"] : undefined,
     })
     return c.json({ ...result })
   })

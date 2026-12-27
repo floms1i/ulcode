@@ -129,9 +129,14 @@ export function CopyRow({ text }: { text: string }) {
       className="flex w-full items-center justify-between gap-3 rounded-[10px] px-3.5 py-2.5 text-left transition-colors"
       style={{ background: "var(--surface-2)" }}
       onClick={async () => {
-        await navigator.clipboard.writeText(text).catch(() => {})
-        setCopied(true)
-        setTimeout(() => setCopied(false), 1400)
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable")
+          await navigator.clipboard.writeText(text)
+          setCopied(true)
+          setTimeout(() => setCopied(false), 1400)
+        } catch {
+          setCopied(false)
+        }
       }}
       title="Click to copy"
     >

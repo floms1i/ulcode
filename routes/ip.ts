@@ -8,13 +8,40 @@ import { Hono } from "hono"
 import { scrape } from "../engine/scraper.ts"
 import { validateAll } from "../engine/validator.ts"
 import { sweepQuota } from "../engine/quota-sweep.ts"
-import { rotate, clearExit, currentExit } from "../engine/rotator.ts"
+import { rotate, clearExit, currentExit, exitIdentity } from "../engine/rotator.ts"
 import { egressAvailable, workerEgressIp } from "../engine/egress-client.ts"
-import { ensureTunnels, listOvpnConfigs, ovpnDir, rotateTunnel, slotStatus, stopAllTunnels } from "../engine/vpn-pool.ts"
+import {
+  activateTunnel,
+  ensureTunnels,
+  listOvpnConfigs,
+  ovpnDir,
+  rotateTunnel,
+  slotStatus,
+  stopAllTunnels,
+} from "../engine/vpn-pool.ts"
 import { ensureWarpTunnels, rotateWarpExit, stopAllWarp, warpSlotStatus } from "../engine/warp-pool.ts"
 import { autoConfigCount, replenishOvpnConfigs } from "../engine/vpn-gate.ts"
-import { getRotation, listProxies } from "../db.ts"
+import { countProxies, getRotation, listProxies, type ProxyRow } from "../db.ts"
+import { jsonObject } from "./body.ts"
 import type { Database } from "bun:sqlite"
+
+/** Strip proxy credentials before returning a proxy row from the dashboard API. */
+function publicProxy(p: ProxyRow): Omit<ProxyRow, "username" | "password"> {
+  return {
+    id: p.id,
+    ip: p.ip,
+    port: p.port,
+    source: p.source,
+    protocol: p.protocol,
+    latency_ms: p.latency_ms,
+    successes: p.successes,
+    failures: p.failures,
+    alive: p.alive,
+    quota_until: p.quota_until,
+    last_checked: p.last_checked,
+    created_at: p.created_at,
+  }
+}
 
 export function ipRoutes(db: Database): Hono {
   const app = new Hono()
@@ -22,30 +49,31 @@ export function ipRoutes(db: Database): Hono {
   // GET /api/ip/status — engine + worker health and current exit.
   app.get("/status", async (c) => {
     const worker = await egressAvailable()
+    const current = currentExit(db)
     return c.json({
       workerOnline: worker,
       rotation: getRotation(db),
-      currentExit: currentExit(db),
-      aliveCount: listProxies(db, true, 1000).length,
-      totalCount: listProxies(db, false, 1000).length,
+      currentExit: current ? publicProxy(current) : null,
+      aliveCount: countProxies(db, true),
+      totalCount: countProxies(db, false),
     })
   })
 
   // POST /api/ip/scrape — pull fresh exits from the platform registry.
   app.post("/scrape", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
-    const selected = Array.isArray(body.sources) ? body.sources.map(String) : undefined
+    const body = await jsonObject(c)
+    const selected = Array.isArray(body["sources"]) ? body["sources"].map(String) : undefined
     const outcome = await scrape(db, selected)
     return c.json({ ok: true, ...outcome })
   })
 
   // POST /api/ip/validate — prove which exits are alive and rank them.
   app.post("/validate", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
+    const body = await jsonObject(c)
     const result = await validateAll(db, {
-      onlyAlive: body.onlyAlive === true,
-      maxLatencyMs: typeof body.maxLatencyMs === "number" ? body.maxLatencyMs : undefined,
-      limit: typeof body.limit === "number" ? body.limit : undefined,
+      onlyAlive: body["onlyAlive"] === true,
+      maxLatencyMs: typeof body["maxLatencyMs"] === "number" ? body["maxLatencyMs"] : undefined,
+      limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
     })
     return c.json({ ok: true, ...result })
   })
@@ -54,10 +82,10 @@ export function ipRoutes(db: Database): Hono {
   // the ones whose free-tier quota bucket is still fresh (200). 429s stamp the retry-after
   // window on the exit so the rotator ranks fresh buckets first.
   app.post("/sweep", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
+    const body = await jsonObject(c)
     const result = await sweepQuota(db, {
-      limit: typeof body.limit === "number" ? body.limit : undefined,
-      concurrency: typeof body.concurrency === "number" ? body.concurrency : undefined,
+      limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
+      concurrency: typeof body["concurrency"] === "number" ? body["concurrency"] : undefined,
     })
     return c.json({ ok: true, swept: result.swept, fresh: result.fresh, limited: result.limited, dead: result.dead, winners: result.winners })
   })
@@ -65,14 +93,19 @@ export function ipRoutes(db: Database): Hono {
   // GET /api/ip/list — the pool, alive-only by default.
   app.get("/list", (c) => {
     const onlyAlive = c.req.query("alive") !== "0"
-    const limit = Number(c.req.query("limit") ?? 200)
-    return c.json({ ok: true, proxies: listProxies(db, onlyAlive, limit) })
+    const rawLimit = c.req.query("limit")
+    let limit = 200
+    if (rawLimit !== undefined && rawLimit.trim() !== "") {
+      const parsed = Number(rawLimit)
+      if (Number.isFinite(parsed)) limit = Math.max(1, Math.min(1000, Math.floor(parsed)))
+    }
+    return c.json({ ok: true, proxies: listProxies(db, onlyAlive, limit).map(publicProxy) })
   })
 
   // POST /api/ip/rotate — move the live exit to the next fastest alive proxy.
   app.post("/rotate", (c) => {
     const result = rotate(db)
-    return c.json({ ...result }, result.ok ? 200 : 409)
+    return c.json({ ...result, proxy: result.proxy ? publicProxy(result.proxy) : null }, result.ok ? 200 : 409)
   })
 
   // POST /api/ip/direct — drop the proxy and go direct.
@@ -102,16 +135,16 @@ export function ipRoutes(db: Database): Hono {
 
   // POST /api/ip/vpn/replenish — pull fresh .ovpn configs from VPN Gate (body: { maxNew? }).
   app.post("/vpn/replenish", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
-    const maxNew = typeof body.maxNew === "number" ? Math.max(1, Math.min(body.maxNew, 100)) : 30
+    const body = await jsonObject(c)
+    const maxNew = typeof body["maxNew"] === "number" ? Math.max(1, Math.min(body["maxNew"], 100)) : 30
     const result = await replenishOvpnConfigs(db, { maxNew })
     return c.json({ ok: result.error === null, ...result, configs: listOvpnConfigs().length, autoConfigs: autoConfigCount() })
   })
 
   // POST /api/ip/vpn/up — bring the tunnel pool up (body: { count? }).
   app.post("/vpn/up", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
-    const count = typeof body.count === "number" ? Math.max(1, Math.min(body.count, 16)) : 2
+    const body = await jsonObject(c)
+    const count = typeof body["count"] === "number" ? Math.max(1, Math.min(body["count"], 16)) : 2
     const slots = await ensureTunnels(db, count)
     return c.json({ ok: slots.some((s) => s.status === "running"), slots })
   })
@@ -122,14 +155,26 @@ export function ipRoutes(db: Database): Hono {
     return c.json({ ok: true, slots: slotStatus(db) })
   })
 
-  // POST /api/ip/vpn/rotate — restart the live tunnel on the next .ovpn config (new IP).
+  // POST /api/ip/vpn/rotate — restart the live tunnel on the next .ovpn config (new IP)
+  // and make the freshly started tunnel the live exit (bumps rotation epoch/identity).
   app.post("/vpn/rotate", async (c) => {
     const cur = currentExit(db)
     const slot = await rotateTunnel(db, cur)
     if (!slot || slot.status !== "running") {
       return c.json({ ok: false, message: slot?.message ?? "no config available", slots: slotStatus(db) }, 409)
     }
-    return c.json({ ok: true, slot, slots: slotStatus(db) })
+    const proxy = activateTunnel(db, slot)
+    if (!proxy) {
+      return c.json({ ok: false, message: "tunnel started but is not registered in the pool", slots: slotStatus(db) }, 500)
+    }
+    return c.json({
+      ok: true,
+      message: `rotated tunnel ${slot.container} -> ${slot.exitIp ?? "?"}`,
+      slot,
+      proxy: publicProxy(proxy),
+      rotation: getRotation(db),
+      slots: slotStatus(db),
+    })
   })
 
   // ---- Cloudflare WARP pool (wireproxy containers, fresh egress IPv6 per session) ----
@@ -141,16 +186,22 @@ export function ipRoutes(db: Database): Hono {
 
   // POST /api/ip/warp/up — bring the WARP pool up (body: { count? }).
   app.post("/warp/up", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
-    const count = typeof body.count === "number" ? Math.max(1, Math.min(body.count, 16)) : 2
+    const body = await jsonObject(c)
+    const count = typeof body["count"] === "number" ? Math.max(1, Math.min(body["count"], 16)) : 2
     const slots = await ensureWarpTunnels(db, count)
     return c.json({ ok: slots.some((s) => s.status === "running"), slots })
   })
 
   // POST /api/ip/warp/rotate — roll the live WARP slot to a fresh egress IPv6.
   app.post("/warp/rotate", async (c) => {
-    const r = await rotateWarpExit(db, new Set())
-    return c.json({ ok: r.ok, message: r.message, proxy: r.proxy, slots: warpSlotStatus(db) }, r.ok ? 200 : 409)
+    const cur = currentExit(db)
+    const exclude = new Set<string>()
+    if (cur) exclude.add(exitIdentity(db, cur))
+    const r = await rotateWarpExit(db, exclude)
+    return c.json(
+      { ok: r.ok, message: r.message, proxy: r.proxy ? publicProxy(r.proxy) : null, slots: warpSlotStatus(db) },
+      r.ok ? 200 : 409,
+    )
   })
 
   // POST /api/ip/warp/down — stop every WARP container.

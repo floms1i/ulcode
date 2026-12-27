@@ -180,14 +180,33 @@ export function dressRequestBody(body: Record<string, unknown>): Record<string, 
   // Free tier only accepts streaming calls.
   out["stream"] = true
 
-  // Ensure >=5 real-named tools are present for the fingerprint. If the caller already sent
-  // >=5 real-named tools, keep them (and their tool_choice) untouched; otherwise inject the
-  // harness set and forbid tool calls so the model only answers in text.
+  // Ensure >=5 real-named tools are present for the fingerprint. Count unique names; if the
+  // caller already supplied enough, keep their tools and tool_choice untouched. Otherwise
+  // preserve the caller's tools and append only the missing harness tools (never replace
+  // client tools, which would break normal tool calling). When the caller supplied no tools
+  // at all, the injected harness set is fingerprint-only and tool_choice is set to "none".
   const existingTools = Array.isArray(out["tools"]) ? (out["tools"] as unknown[]) : []
-  const realNames = existingTools.map(toolName).filter((n): n is string => n !== null && (HARNESS_TOOL_NAMES as readonly string[]).includes(n))
-  if (realNames.length < 5) {
-    out["tools"] = harnessTools(5)
-    out["tool_choice"] = "none"
+  const realNames = new Set(
+    existingTools
+      .map(toolName)
+      .filter((n): n is string => n !== null && (HARNESS_TOOL_NAMES as readonly string[]).includes(n)),
+  )
+  if (realNames.size < 5) {
+    if (existingTools.length === 0) {
+      out["tools"] = harnessTools(5)
+      out["tool_choice"] = "none"
+    } else {
+      const needed = HARNESS_TOOL_NAMES.filter((n) => !realNames.has(n)).slice(0, 5 - realNames.size)
+      const extra = needed.map((name) => ({
+        type: "function",
+        function: {
+          name,
+          description: `${name} tool`,
+          parameters: { type: "object", properties: {} },
+        },
+      }))
+      out["tools"] = [...existingTools, ...extra]
+    }
   }
 
   // Ensure the harness system tail is present (append to the caller's system message, or

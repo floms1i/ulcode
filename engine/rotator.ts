@@ -54,7 +54,7 @@ export function pickNext(db: Database, excludeHosts?: Set<string>): ProxyRow | n
   if (alive.length === 0) return null
   const now = Date.now()
   const isCurrent = (p: ProxyRow) => current !== null && p.ip === current.ip && p.port === current.port
-  const isExcluded = (p: ProxyRow) => excludeHosts !== undefined && excludeHosts.has(exitKey(p))
+  const isExcluded = (p: ProxyRow) => excludeHosts !== undefined && excludeHosts.has(exitIdentity(db, p))
   const isQuotaStamped = (p: ProxyRow) => p.quota_until !== null && p.quota_until > now
 
   // Fresh exits that actually get a free-tier bucket: Cloudflare WARP (new egress IPv6 every
@@ -103,8 +103,9 @@ export function rotate(db: Database, excludeHosts?: Set<string>): { ok: boolean;
   const next = pickNext(db, excludeHosts)
   if (next === null) {
     const rotation = getRotation(db)
-    setRotation(db, { last_error: "no alive proxies; run scrape + validate first" })
-    return { ok: false, rotation, proxy: null, message: "No alive proxies. Scrape and validate first." }
+    const failed = { ...rotation, last_error: "no alive proxies; run scrape + validate first" }
+    setRotation(db, { last_error: failed.last_error })
+    return { ok: false, rotation: failed, proxy: null, message: "No alive proxies. Scrape and validate first." }
   }
   const rotation = applyExit(db, next)
   return { ok: true, rotation, proxy: next, message: `Rotated to ${next.ip}:${next.port} (epoch ${rotation.epoch.slice(0, 8)})` }
@@ -113,8 +114,23 @@ export function rotate(db: Database, excludeHosts?: Set<string>): { ok: boolean;
 /** Drop the exit back to a direct connection (no proxy). */
 export function clearExit(db: Database): RotationRow {
   clearProxyEnv()
-  setRotation(db, { current_proxy_id: null, last_error: null })
-  return getRotation(db)
+  const rotation = getRotation(db)
+  const next: RotationRow = {
+    ...rotation,
+    current_proxy_id: null,
+    rotations: rotation.rotations + 1,
+    epoch: randomUUID(),
+    rotated_at: new Date().toISOString(),
+    last_error: null,
+  }
+  setRotation(db, {
+    current_proxy_id: next.current_proxy_id,
+    rotations: next.rotations,
+    epoch: next.epoch,
+    rotated_at: next.rotated_at,
+    last_error: next.last_error,
+  })
+  return next
 }
 
 /** The proxy currently in use, or null when direct. */

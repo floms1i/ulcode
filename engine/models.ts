@@ -54,10 +54,9 @@ export function models(db: Database, filter: ModelFilter = {}): ModelRow[] {
   return rows
 }
 
-/** Enable or disable a model's routability. */
+/** Enable or disable a model's routability. Returns false when the model does not exist. */
 export function toggle(db: Database, providerId: string, modelId: string, enabled: boolean): boolean {
-  setModelEnabled(db, providerId, modelId, enabled)
-  return true
+  return setModelEnabled(db, providerId, modelId, enabled)
 }
 
 /** Count models by tier and quota state, for dashboard summary tiles. */
@@ -112,7 +111,6 @@ export async function syncFromGateway(db: Database): Promise<{ synced: number; f
         context: m.limit?.context ?? m.context_length,
         costInput: inPrice,
         costOutput: outPrice,
-        enabled: true,
       })
       seen.add(m.id)
       synced++

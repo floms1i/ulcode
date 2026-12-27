@@ -108,6 +108,15 @@ export default function App() {
     window.location.hash = page
   }, [page])
 
+  useEffect(() => {
+    const onHashChange = () => {
+      const h = window.location.hash.replace("#", "")
+      setPage((NAV.some((n) => n.id === h) ? h : "overview") as Page)
+    }
+    window.addEventListener("hashchange", onHashChange)
+    return () => window.removeEventListener("hashchange", onHashChange)
+  }, [])
+
   const refresh = useCallback(async () => {
     const r = await Promise.allSettled([api.status(), api.warpSlots(), api.vpnSlots(), api.models(false)])
     if (r[0].status === "fulfilled") setStatus(r[0].value)

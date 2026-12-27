@@ -18,10 +18,12 @@
  */
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
+import { isIP } from "node:net"
 import { burnExitIp, isExitIpBurned, listProxies, markProxy, upsertProxy, type ProxyRow } from "../db.ts"
 import { applyExit, exitIdentity } from "./rotator.ts"
 import { GATEWAY_CHAT } from "./models.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
+import { egressAuthHeaders } from "./egress-client.ts"
 import type { Database } from "bun:sqlite"
 
 /** Docker network shared with the egress worker — container names resolve over DNS. */
@@ -80,7 +82,7 @@ export async function probeWarpExitIp(container: string): Promise<string | null>
   try {
     const res = await fetch(`${egressUrl}/fetch`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: egressAuthHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
         url: IP_CHECK_URL,
         method: "GET",
@@ -94,7 +96,7 @@ export async function probeWarpExitIp(container: string): Promise<string | null>
     const text = (await res.text()).trim()
     // Require an IPv6 address (contains a colon): a bare IPv4 here would be WARP's shared
     // address, which the gateway has already burned for everyone.
-    return /^[0-9a-fA-F:]{4,45}$/.test(text) && text.includes(":") ? text : null
+    return isIP(text) === 6 ? text : null
   } catch {
     return null
   }
@@ -189,7 +191,7 @@ export async function probeWarpChat(container: string): Promise<{ status: number
   try {
     const res = await fetch(`${egressUrl}/fetch`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: egressAuthHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
         url: GATEWAY_CHAT,
         method: "POST",
@@ -287,6 +289,7 @@ async function rollWarpSlotUnlocked(
     if (s.status !== "running" || !s.exitIp) {
       last = s
       log(`slot ${slot}: WARP session ${attempt} did not connect (${s.message ?? "?"})`)
+      db.query("UPDATE warp_slots SET exit_ip = NULL, updated_at = datetime('now') WHERE slot = ?").run(slot)
       continue
     }
     // Same IPv6 as before, or a known-drained one: reconnect to roll a new address.
@@ -294,6 +297,7 @@ async function rollWarpSlotUnlocked(
       log(`slot ${slot}: exit ${s.exitIp} already drained — reconnecting for a new IPv6`)
       last = { ...s, status: "error", message: `exit ${s.exitIp} is quota-exhausted` }
       docker(["rm", "-f", container], 20_000)
+      db.query("UPDATE warp_slots SET exit_ip = NULL, updated_at = datetime('now') WHERE slot = ?").run(slot)
       continue
     }
     const probe = await probeWarpChat(container)
@@ -312,6 +316,7 @@ async function rollWarpSlotUnlocked(
     }
     docker(["rm", "-f", container], 20_000)
     db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(container, WARP_PORT)
+    db.query("UPDATE warp_slots SET exit_ip = NULL, updated_at = datetime('now') WHERE slot = ?").run(slot)
   }
   return last
 }
@@ -347,6 +352,7 @@ export function stopWarpSlot(db: Database, slot: number): void {
   const container = warpSlotName(slot)
   docker(["rm", "-f", container], 20_000)
   db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(container, WARP_PORT)
+  db.query("UPDATE warp_slots SET exit_ip = NULL, updated_at = datetime('now') WHERE slot = ?").run(slot)
 }
 
 /** Stop every WARP container managed by ulcode. */

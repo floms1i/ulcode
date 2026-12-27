@@ -257,7 +257,10 @@ export function upsertProxy(
     .query(
       `INSERT INTO proxies (ip, port, source, protocol, username, password)
        VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(ip, port, source) DO UPDATE SET protocol = excluded.protocol
+       ON CONFLICT(ip, port, source) DO UPDATE SET
+         protocol = excluded.protocol,
+         username = COALESCE(excluded.username, proxies.username),
+         password = COALESCE(excluded.password, proxies.password)
        RETURNING id`,
     )
     .get(p.ip, p.port, p.source, p.protocol ?? "http", p.username ?? null, p.password ?? null) as { id: number }
@@ -324,6 +327,13 @@ export function listProxies(db: Database, onlyAlive = false, limit = 500): Proxy
        LIMIT ?`,
     )
     .all(now, limit) as ProxyRow[]
+}
+
+/** Total number of proxies (optionally alive only), without a list limit. */
+export function countProxies(db: Database, onlyAlive = false): number {
+  const where = onlyAlive ? "WHERE alive = 1" : ""
+  const row = db.query(`SELECT COUNT(*) AS n FROM proxies ${where}`).get() as { n: number } | null
+  return Number(row?.n ?? 0)
 }
 
 /**
@@ -427,8 +437,8 @@ export function setKeyLock(db: Database, id: number, locked: boolean): void {
   db.query("UPDATE apikeys SET locked = ?, updated_at = datetime('now') WHERE id = ?").run(locked ? 1 : 0, id)
 }
 
-export function deleteApiKey(db: Database, id: number): void {
-  db.query("DELETE FROM apikeys WHERE id = ?").run(id)
+export function deleteApiKey(db: Database, id: number): boolean {
+  return db.query("DELETE FROM apikeys WHERE id = ?").run(id).changes > 0
 }
 
 // ---- models ----
@@ -471,7 +481,7 @@ export function upsertModel(
      ON CONFLICT(provider_id, model_id) DO UPDATE SET
        name = excluded.name, free = excluded.free, context = excluded.context,
        cost_input = excluded.cost_input, cost_output = excluded.cost_output,
-       enabled = excluded.enabled, updated_at = datetime('now')`,
+       updated_at = datetime('now')`,
   ).run(
     m.providerId,
     m.modelId,
@@ -484,12 +494,11 @@ export function upsertModel(
   )
 }
 
-export function setModelEnabled(db: Database, providerId: string, modelId: string, enabled: boolean): void {
-  db.query("UPDATE models SET enabled = ?, updated_at = datetime('now') WHERE provider_id = ? AND model_id = ?").run(
-    enabled ? 1 : 0,
-    providerId,
-    modelId,
-  )
+export function setModelEnabled(db: Database, providerId: string, modelId: string, enabled: boolean): boolean {
+  const r = db
+    .query("UPDATE models SET enabled = ?, updated_at = datetime('now') WHERE provider_id = ? AND model_id = ?")
+    .run(enabled ? 1 : 0, providerId, modelId)
+  return r.changes > 0
 }
 
 /** Record the outcome of a quota test for one model. */
@@ -514,4 +523,11 @@ export function quotaSummary(db: Database): { ok: number; limited: number; unava
   const rows = db.query("SELECT quota_state FROM models").all() as { quota_state: string }[]
   const count = (s: string) => rows.filter((r) => (r.quota_state ?? "unknown") === s).length
   return { ok: count("ok"), limited: count("limited"), unavailable: count("unavailable"), auth: count("auth"), unknown: count("unknown") + rows.filter((r) => !r.quota_state).length }
+}
+
+// Allow `bun run db.ts --migrate` to create/upgrade the database schema.
+if (import.meta.main) {
+  const db = openDb()
+  db.close()
+  console.log(`[ulcode] database ready/migrated: ${DB_PATH}`)
 }

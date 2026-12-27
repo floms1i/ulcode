@@ -28,6 +28,23 @@ import type { Database } from "bun:sqlite"
 const MIN_ALIVE = 5
 /** Default cadence for the background health cycle. */
 const DEFAULT_INTERVAL_MS = 5 * 60_000
+/** Never allow a tight loop from a bad intervalMs (0/negative/NaN). */
+const MIN_INTERVAL_MS = 10_000
+const MAX_INTERVAL_MS = 24 * 60 * 60_000
+
+/** Clamp an untrusted interval value into a safe positive range. */
+export function clampIntervalMs(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return DEFAULT_INTERVAL_MS
+  return Math.max(MIN_INTERVAL_MS, Math.min(MAX_INTERVAL_MS, Math.floor(value)))
+}
+
+function warpPoolEnabled(): boolean {
+  return (process.env["ULCODE_WARP_POOL"] ?? "1") !== "0"
+}
+
+function vpnPoolEnabled(): boolean {
+  return (process.env["ULCODE_VPN_POOL"] ?? "1") !== "0"
+}
 
 export interface AutoPilotState {
   running: boolean
@@ -54,6 +71,7 @@ const state: AutoPilotState = {
 }
 
 let timer: ReturnType<typeof setInterval> | null = null
+let cycleInFlight: Promise<AutoPilotState> | null = null
 
 /** Snapshot of the autopilot state for the dashboard. */
 export function autopilotStatus(): AutoPilotState {
@@ -68,7 +86,7 @@ export function startAutoPilot(db: Database, options: { intervalMs?: number } = 
   if (state.running) return { ...state }
   state.running = true
   state.startedAt = new Date().toISOString()
-  state.intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS
+  state.intervalMs = clampIntervalMs(options.intervalMs)
   void runCycle(db)
   timer = setInterval(() => void runCycle(db), state.intervalMs)
   return { ...state }
@@ -87,36 +105,50 @@ export function stopAutoPilot(): AutoPilotState {
  * live exit off a dead one. Safe to call manually from the dashboard too.
  */
 export async function runCycle(db: Database): Promise<AutoPilotState> {
+  if (cycleInFlight) return cycleInFlight
+  cycleInFlight = runCycleUnlocked(db)
+  try {
+    return await cycleInFlight
+  } finally {
+    cycleInFlight = null
+  }
+}
+
+async function runCycleUnlocked(db: Database): Promise<AutoPilotState> {
   state.cycles++
   state.lastCycleAt = new Date().toISOString()
   try {
     // Keep the WARP pool alive first: each WireGuard session gets a fresh egress IPv6 and a
     // fresh free-tier bucket, so this is the primary unlimited exit source. Roll any slot
-    // whose IPv6 is already drained.
-    const warpSlots = await ensureWarpTunnels(db, 2)
-    if (warpSlots.length > 0) {
-      state.lastRotation = `warp: ${warpSlots.map((s) => `${s.container}=${s.exitIp ?? "?"}`).join(", ")}`
-    }
-    const warpRefreshed = await refreshBurnedWarp(db)
-    if (warpRefreshed.length > 0) {
-      state.lastRotation = `warp refreshed: ${warpRefreshed.map((s) => `${s.container}->${s.exitIp ?? "?"}`).join(", ")}`
-    }
-
-    // Replenish the .ovpn config pool from VPN Gate when it runs low: burned exit IPs make
-    // old configs useless, and VPN Gate publishes fresh servers continuously.
-    if (listOvpnConfigs().length < 40) {
-      const rep = await replenishOvpnConfigs(db, { maxNew: 30 })
-      if (rep.written > 0) state.lastRotation = `vpn configs: +${rep.written} from VPN Gate (${rep.fetched} servers)`
-      if (rep.error) console.warn(`[ulcode] vpn-gate replenish: ${rep.error}`)
+    // whose IPv6 is already drained. Respect ULCODE_WARP_POOL=0 even after boot.
+    if (warpPoolEnabled()) {
+      const warpSlots = await ensureWarpTunnels(db, 2)
+      if (warpSlots.length > 0) {
+        state.lastRotation = `warp: ${warpSlots.map((s) => `${s.container}=${s.exitIp ?? "?"}`).join(", ")}`
+      }
+      const warpRefreshed = await refreshBurnedWarp(db)
+      if (warpRefreshed.length > 0) {
+        state.lastRotation = `warp refreshed: ${warpRefreshed.map((s) => `${s.container}->${s.exitIp ?? "?"}`).join(", ")}`
+      }
     }
 
     // Keep the residential VPN tunnel pool alive as a secondary exit source (and fallback
-    // when WARP is unavailable). Rotate any tunnel whose exit IP is already drained.
-    const slots = await ensureTunnels(db, 2)
-    if (slots.length > 0) state.lastRotation = `vpn tunnels: ${slots.map((s) => `${s.container}=${s.exitIp ?? "?"}`).join(", ")}`
-    const refreshed = await refreshBurnedTunnels(db)
-    if (refreshed.length > 0) {
-      state.lastRotation = `vpn refreshed: ${refreshed.map((s) => `${s.container}->${s.exitIp ?? "?"}`).join(", ")}`
+    // when WARP is unavailable). Respect ULCODE_VPN_POOL=0 for both replenish and tunnels.
+    if (vpnPoolEnabled()) {
+      // Replenish the .ovpn config pool from VPN Gate when it runs low: burned exit IPs make
+      // old configs useless, and VPN Gate publishes fresh servers continuously.
+      if (listOvpnConfigs().length < 40) {
+        const rep = await replenishOvpnConfigs(db, { maxNew: 30 })
+        if (rep.written > 0) state.lastRotation = `vpn configs: +${rep.written} from VPN Gate (${rep.fetched} servers)`
+        if (rep.error) console.warn(`[ulcode] vpn-gate replenish: ${rep.error}`)
+      }
+
+      const slots = await ensureTunnels(db, 2)
+      if (slots.length > 0) state.lastRotation = `vpn tunnels: ${slots.map((s) => `${s.container}=${s.exitIp ?? "?"}`).join(", ")}`
+      const refreshed = await refreshBurnedTunnels(db)
+      if (refreshed.length > 0) {
+        state.lastRotation = `vpn refreshed: ${refreshed.map((s) => `${s.container}->${s.exitIp ?? "?"}`).join(", ")}`
+      }
     }
 
     const alive = listProxies(db, true, 1000)
@@ -171,6 +203,27 @@ export interface SmartChatResult {
 export async function smartChat(db: Database, opts: SmartChatOptions): Promise<SmartChatResult> {
   const provider = opts.provider ?? "opencode"
   const maxAttempts = Math.max(1, opts.maxAttempts ?? 5)
+  // A model disabled in the dashboard is not routable.
+  const modelRow = db
+    .query(
+      `SELECT enabled FROM models WHERE provider_id = ? AND (model_id = ? OR model_id = ?) LIMIT 1`,
+    )
+    .get(provider, opts.model, opts.model.replace(/^[^/]+\//, "")) as { enabled: number } | undefined
+  if (modelRow?.enabled === 0) {
+    return {
+      ok: false,
+      model: opts.model,
+      attempts: 0,
+      rotations: 0,
+      status: 0,
+      exitIp: null,
+      keyId: null,
+      keysTried: 0,
+      state: "disabled",
+      detail: `model ${opts.model} is disabled`,
+      error: `Model ${opts.model} is disabled in the catalog.`,
+    }
+  }
   const usedKeys = new Set<number>()
   /** Hosts (ip:port) already tried this request — rotation avoids them while the pool lasts. */
   const triedExits = new Set<string>()
@@ -206,9 +259,10 @@ export async function smartChat(db: Database, opts: SmartChatOptions): Promise<S
       rotations++
     }
 
-    // 2. Pick a vault key (skipping ones already tried), recover its secret.
+    // 2. Pick a vault key (skipping ones already tried), recover its secret. An explicit
+    // per-call apiKey override always wins over the vault.
     const key = pickKey(db, provider, usedKeys)
-    const keySecret = key ? secret(db, key.id) : opts.apiKey ?? null
+    const keySecret = opts.apiKey ?? (key ? secret(db, key.id) : null)
     const sessionId = mintSessionId()
     console.log(
       `[ulcode] smartChat attempt ${attempt}: provider=${provider} key=${key ? key.id : "none"} sid=${sessionId.slice(0, 18)} usedKeys=[${[...usedKeys]}]`,
@@ -318,7 +372,8 @@ export async function smartChat(db: Database, opts: SmartChatOptions): Promise<S
       burnVpnExit(db, exit, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null)
       burnWarpExit(db, exit, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null)
       triedExits.add(exitIdentity(db, exit))
-      if (key) usedKeys.add(key.id)
+      // Keep the key available: the free-tier bucket is per exit IP, so rotating the exit
+      // is enough to reset quota; only an auth failure should discard a key.
       continue
     }
     if (quota === "auth" && key) {

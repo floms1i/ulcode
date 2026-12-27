@@ -71,10 +71,19 @@ ulcode/
 ### With Docker (recommended — isolated IP connections)
 
 ```bash
+# Required shared secret between the app and the internal egress worker.
+echo "ULCODE_EGRESS_TOKEN=$(openssl rand -hex 32)" > .env
 docker compose up --build
 # dashboard + API: http://localhost:20789
-# egress worker:   http://localhost:28090 (internal)
+# egress worker:   internal Docker network only (no host port published)
 ```
+
+The app container mounts the Docker socket and the host WARP/VPN config paths so it can
+manage sibling `ulcode-warp-*`/`ulcode-vpn-*` containers. Ensure `/root/ulcode/ovpn-auto`
+exists and is writable by the app user (uid 1000 in the image); use `DOCKER_GID`,
+`ULCODE_WARP_HOST_DIR`, `ULCODE_OVPN_HOST_DIR` and `ULCODE_OVPN_AUTO_HOST_DIR` to override
+the defaults. Set `ULCODE_WARP_POOL=0` and/or `ULCODE_VPN_POOL=0` to run without those
+pools.
 
 ### Without Docker (host fallback)
 
@@ -280,6 +289,7 @@ bears; when every key is depleted it falls back to anonymous (IP-only) bypass.
 |-----|---------|---------|
 | `PORT` | `20789` | app/dashboard port |
 | `ULCODE_EGRESS_URL` | `http://localhost:28090` | egress worker URL |
+| `ULCODE_EGRESS_TOKEN` | unset (loopback-only worker) | shared bearer secret for the egress worker's `/fetch` and `/ip` |
 | `ULCODE_DB` | `./ulcode.sqlite` | SQLite path |
 | `ULCODE_UPSTREAM` | OpenCode gateway | OpenAI-compatible base URL for `/v1` inference |
 | `ULCODE_GATEWAY_MODELS` | OpenCode gateway | live model catalogue URL |
@@ -297,6 +307,7 @@ bears; when every key is depleted it falls back to anonymous (IP-only) bypass.
 | `ULCODE_VPNGATE_COUNTRIES` | `JP,KR,TH,VN,ID,SG,TW,US` | preferred VPN Gate countries (in order) |
 | `ULCODE_DOCKER_NETWORK` | `ulcode_ulcode-net` | Docker network shared with the egress worker |
 | `EGRESS_PORT` |  `28090` | worker port (inside Docker) |
+| `EGRESS_HOST` | `0.0.0.0` with token, else `127.0.0.1` | worker bind address |
 
 ## Disclaimer
 

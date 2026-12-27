@@ -20,6 +20,7 @@ import { apikeyRoutes } from "./routes/apikey.ts"
 import { modelRoutes } from "./routes/model.ts"
 import { autopilotRoutes } from "./routes/autopilot.ts"
 import { openaiRoutes } from "./routes/openai.ts"
+import { jsonObject } from "./routes/body.ts"
 
 const PORT = Number(process.env["PORT"] ?? 20789)
 const WEB_DIST = join(import.meta.dir, "web", "dist")
@@ -74,16 +75,23 @@ const app = new Hono()
 
 // ---------- operator auth ----------
 const COOKIE = "ulcode_session"
-/** The Bun server handle — declared early so auth routes can resolve the client IP.
+/** The Bun server handles — declared early so auth routes can resolve the client IP.
  *  Loopback-only by default: binds BOTH 127.0.0.1 and ::1 so clients whose
  *  runtime resolves localhost to IPv6 (undici, many Node/Bun tools) still
  *  connect. Set ULCODE_BIND (e.g. 0.0.0.0) to expose deliberately. */
-const servers = process.env["ULCODE_BIND"]
-  ? [Bun.serve({ hostname: process.env["ULCODE_BIND"], port: PORT, fetch: app.fetch })]
-  : [
-      Bun.serve({ hostname: "127.0.0.1", port: PORT, fetch: app.fetch }),
-      Bun.serve({ hostname: "::1", port: PORT, fetch: app.fetch }),
-    ]
+const servers: Array<ReturnType<typeof Bun.serve>> = []
+if (process.env["ULCODE_BIND"]) {
+  servers.push(Bun.serve({ hostname: process.env["ULCODE_BIND"], port: PORT, fetch: app.fetch }))
+} else {
+  servers.push(Bun.serve({ hostname: "127.0.0.1", port: PORT, fetch: app.fetch }))
+  try {
+    servers.push(Bun.serve({ hostname: "::1", port: PORT, fetch: app.fetch }))
+  } catch (err) {
+    console.warn(
+      `[ulcode] IPv6 loopback bind failed (continuing on IPv4): ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
 
 /** Client IP for the login guard — whichever server handle took the connection. */
 function clientIP(req: Request): string | undefined {
@@ -98,59 +106,141 @@ function clientIP(req: Request): string | undefined {
   return undefined
 }
 
+/** Source IP for the login guard. Forwarded headers are only trusted when opted in. */
+function loginSourceIp(c: Context): string {
+  const trustProxy = (process.env["ULCODE_TRUST_PROXY"] ?? "0") === "1"
+  if (trustProxy) {
+    const xff = c.req.header("x-forwarded-for")?.split(",")[0]?.trim()
+    if (xff) return xff
+    const real = c.req.header("x-real-ip")?.trim()
+    if (real) return real
+  }
+  return clientIP(c.req.raw) ?? "unknown"
+}
+
+/** Extract a case-insensitive `Authorization: Bearer ...` token. */
+function bearerToken(c: Context): string | undefined {
+  const header = c.req.header("authorization")
+  if (!header) return undefined
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim())
+  return match?.[1]?.trim() || undefined
+}
+
+/** Session token from the API bearer header or the dashboard cookie. */
+function sessionToken(c: Context): string | undefined {
+  return bearerToken(c) ?? getCookie(c, COOKIE) ?? undefined
+}
+
 function authed(c: Context): boolean {
-  // Session rides an httpOnly cookie (browser) or a Bearer token (API/script use).
-  const bearer = c.req.header("authorization")
-  const token = bearer?.startsWith("Bearer ") ? bearer.slice(7) : undefined
-  return checkSession(db, token ?? getCookie(c, COOKIE))
+  return checkSession(db, sessionToken(c))
+}
+
+/** Mark the session cookie Secure when the request arrived over HTTPS / a TLS proxy. */
+function isSecureRequest(c: Context): boolean {
+  if ((process.env["ULCODE_COOKIE_SECURE"] ?? "0") === "1") return true
+  const forwardedProto = (c.req.header("x-forwarded-proto") ?? "").split(",")[0]?.trim().toLowerCase()
+  if (forwardedProto) return forwardedProto === "https"
+  try {
+    return new URL(c.req.url).protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
+/** Allowed cross-origin callers for /v1. Defaults to localhost (any port). */
+function allowedCorsOrigin(c: Context): string | null {
+  const origin = c.req.header("origin")
+  if (!origin) return null
+  const configured = (process.env["ULCODE_CORS_ORIGINS"] ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (configured.length > 0) return configured.includes(origin) ? origin : null
+  try {
+    const parsed = new URL(origin)
+    const self = new URL(c.req.url).origin
+    if (parsed.origin === self) return origin
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
+    return ["localhost", "127.0.0.1", "[::1]", "::1"].includes(parsed.hostname) ? origin : null
+  } catch {
+    return null
+  }
 }
 
 // /api/auth/* — login, logout, session state, password change.
 const auth = new Hono()
-auth.get("/state", (c) => c.json({ authed: authed(c), mustChange: mustChangePassword(db), lockouts: guardSnapshot(db) }))
+auth.get("/state", (c) => {
+  const ok = authed(c)
+  return c.json({
+    authed: ok,
+    mustChange: mustChangePassword(db),
+    ...(ok ? { lockouts: guardSnapshot(db) } : {}),
+  })
+})
 auth.post("/login", async (c) => {
   // fail2ban: escalating lockout per source IP before touching the password check.
-  const realIp =
-    c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
-    c.req.header("x-real-ip") ||
-    clientIP(c.req.raw) ||
-    "unknown"
+  const realIp = loginSourceIp(c)
   const verdict = guardCheck(db, realIp)
   if (!verdict.allowed) {
     return c.json({ ok: false, error: `too many attempts — locked for ${verdict.retryAfterSec}s` }, 429)
   }
-  const body = await c.req.json().catch(() => ({}))
-  const res = login(db, typeof body.password === "string" ? body.password : "")
+  const body = await jsonObject(c)
+  const res = login(db, typeof body["password"] === "string" ? body["password"] : "")
   if (!res.ok) {
     guardFail(db, realIp)
     return c.json({ ok: false, error: res.error }, 401)
   }
   guardClear(db, realIp)
-  if (res.session) setCookie(c, COOKIE, res.session, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 12 * 3600 })
+  if (res.session) {
+    setCookie(c, COOKIE, res.session, {
+      httpOnly: true,
+      sameSite: "Lax",
+      path: "/",
+      maxAge: 12 * 3600,
+      secure: isSecureRequest(c),
+    })
+  }
   return c.json({ ok: true, mustChange: res.mustChange === true, token: res.session })
 })
 auth.post("/logout", (c) => {
-  const h = c.req.header("authorization")
-  logout(db, h?.startsWith("Bearer ") ? h.slice(7) : undefined)
-  setCookie(c, COOKIE, "", { maxAge: 0, path: "/" })
+  // Revoke whichever session credentials the caller presented — both the Bearer token and
+  // the dashboard cookie — so no copied/stale credential survives a logout.
+  const bearer = bearerToken(c)
+  const cookie = getCookie(c, COOKIE)
+  if (bearer) logout(db, bearer)
+  if (cookie && cookie !== bearer) logout(db, cookie)
+  setCookie(c, COOKIE, "", {
+    httpOnly: true,
+    sameSite: "Lax",
+    path: "/",
+    maxAge: 0,
+    secure: isSecureRequest(c),
+  })
   return c.json({ ok: true })
 })
 auth.post("/password", async (c) => {
-  const body = await c.req.json().catch(() => ({}))
-  // The very first change may ride the fresh login session; afterwards a valid session is required.
-  if (!mustChangePassword(db) && !authed(c)) return c.json({ ok: false, error: "unauthorized" }, 401)
-  const res = changePassword(db, typeof body.current === "string" ? body.current : "", typeof body.next === "string" ? body.next : "")
+  const body = await jsonObject(c)
+  // A valid login session is always required (even for the first-boot password change).
+  if (!authed(c)) return c.json({ ok: false, error: "unauthorized" }, 401)
+  const res = changePassword(
+    db,
+    typeof body["current"] === "string" ? body["current"] : "",
+    typeof body["next"] === "string" ? body["next"] : "",
+    sessionToken(c),
+  )
   if (!res.ok) return c.json({ ok: false, error: res.error }, 400)
   return c.json({ ok: true })
 })
 app.route("/api/auth", auth)
 
 // ---------- dashboard gate ----------
-// Everything under /api (except /api/health and /api/auth/*) needs a valid session.
+// Everything under /api (except /api/health and /api/auth/*) needs a valid session and a
+// changed password. While the default password is active only the auth routes work.
 app.use("/api/*", async (c, next) => {
   const p = c.req.path
   if (p === "/api/health" || p.startsWith("/api/auth/")) return next()
   if (!authed(c)) return c.json({ ok: false, error: "unauthorized — login at the dashboard" }, 401)
+  if (mustChangePassword(db)) return c.json({ ok: false, error: "password change required before using the API" }, 403)
   return next()
 })
 
@@ -165,19 +255,18 @@ app.route("/api/autopilot", autopilotRoutes(db))
 
 // ---------- CORS for the /v1 surface ----------
 // Browser-based clients (e.g. router dashboards served on another localhost port)
-// hit /v1 cross-origin and need preflight answers with the right headers —
-// without them every request is blocked before it ever reaches the handler,
-// which clients report as an unhelpful "Invalid". The dashboard (/api) stays
-// same-origin and needs none of this.
+// hit /v1 cross-origin and need preflight answers with the right headers. Only
+// allowlisted origins are reflected (localhost by default, override with
+// ULCODE_CORS_ORIGINS). Never enable credentialed CORS here: /v1 uses bearer tokens,
+// while the dashboard cookie surface is same-origin only.
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "OPTIONS") {
-    const pre = c.req.header("origin")
-    if (pre) {
-      c.header("Access-Control-Allow-Origin", pre)
+    const origin = allowedCorsOrigin(c)
+    if (origin) {
+      c.header("Access-Control-Allow-Origin", origin)
       c.header("Vary", "Origin")
-      c.header("Access-Control-Allow-Credentials", "true")
     }
-    c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    c.header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
     c.header("Access-Control-Allow-Headers", "authorization, content-type, x-api-key")
     c.header("Access-Control-Max-Age", "86400")
     return c.body(null, 204)
@@ -185,16 +274,28 @@ app.use("/v1/*", async (c, next) => {
   await next()
   // Set CORS headers on the finalized response (handler Responses don't
   // inherit headers set before next()).
-  const origin = c.req.header("origin")
+  const origin = allowedCorsOrigin(c)
   if (origin && c.res) {
     c.res.headers.set("Access-Control-Allow-Origin", origin)
     c.res.headers.append("Vary", "Origin")
-    c.res.headers.set("Access-Control-Allow-Credentials", "true")
   }
 })
 
+// Token management on /v1/tokens is operator-only (dashboard session), not a public mint.
+const requireOperator = async (c: Context, next: () => Promise<void>) => {
+  if (!authed(c)) return c.json({ ok: false, error: "unauthorized — login at the dashboard" }, 401)
+  if (mustChangePassword(db)) return c.json({ ok: false, error: "password change required before using the API" }, 403)
+  return next()
+}
+app.use("/v1/tokens", requireOperator)
+app.use("/v1/tokens/*", requireOperator)
+
 // OpenAI-compatible /v1 surface — point any OpenAI SDK / opencode client here.
 app.route("/v1", openaiRoutes(db))
+
+// Unknown API paths must always return JSON 404 (never the SPA/static fallback).
+app.all("/api/*", (c) => c.json({ ok: false, error: "not found" }, 404))
+app.all("/v1/*", (c) => c.json({ error: { message: "not found", type: "invalid_request_error" } }, 404))
 
 // Serve the dashboard. Built assets take priority; fall back to a hint when absent.
 // The SPA itself is public (login screen lives in the app); data is gated at /api.
@@ -210,6 +311,7 @@ if (existsSync(WEB_DIST)) {
 // SPA fallback: unknown non-API paths return the dashboard shell.
 app.notFound((c) => {
   if (c.req.path.startsWith("/api/")) return c.json({ ok: false, error: "not found" }, 404)
+  if (c.req.path.startsWith("/v1/")) return c.json({ error: { message: "not found", type: "invalid_request_error" } }, 404)
   const index = join(WEB_DIST, "index.html")
   if (existsSync(index)) {
     return c.html(Bun.file(index).text())

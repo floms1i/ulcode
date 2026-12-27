@@ -54,7 +54,18 @@ export default function ExitsPage({ warp, vpn, onChanged }: Props) {
           icon={<IconCloud size={15} />}
           right={
             <div className="flex gap-2">
-              <Button size="sm" onClick={() => run("up", () => api.warpUp(1), "Slot starting…")} disabled={busy !== null} icon={<IconPlus size={12} />}>
+              <Button
+                size="sm"
+                onClick={() =>
+                  run(
+                    "up",
+                    () => api.warpUp(warp.filter((s) => s.status === "running").length + 1),
+                    "Slot starting…",
+                  )
+                }
+                disabled={busy !== null}
+                icon={<IconPlus size={12} />}
+              >
                 Add slot
               </Button>
               <Button

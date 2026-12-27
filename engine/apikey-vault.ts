@@ -52,10 +52,9 @@ export function toggleLock(db: Database, id: number, locked: boolean): boolean {
   return listApiKeys(db).some((k) => k.id === id && (k.locked === 1) === locked)
 }
 
-/** Remove a key from the vault. */
+/** Remove a key from the vault. Returns false when the key does not exist. */
 export function removeKey(db: Database, id: number): boolean {
-  deleteApiKey(db, id)
-  return true
+  return deleteApiKey(db, id)
 }
 
 /** List all keys, newest state first. */

@@ -19,12 +19,14 @@
  */
 import { spawnSync } from "node:child_process"
 import { existsSync, readdirSync } from "node:fs"
+import { isIP } from "node:net"
 import { join } from "node:path"
 import { burnExitIp, cachedConfigExit, isExitIpBurned, listProxies, markProxy, rememberConfigExit, upsertProxy, type ProxyRow } from "../db.ts"
 import { applyExit, exitIdentity, rotate } from "./rotator.ts"
 import { GATEWAY_CHAT } from "./models.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
 import { AUTO_OVPN_DIR, replenishOvpnConfigs } from "./vpn-gate.ts"
+import { egressAuthHeaders } from "./egress-client.ts"
 import type { Database } from "bun:sqlite"
 
 /** Directory holding verified `.ovpn` configs (VPN Gate JP, from /root/ovpn-jp). */
@@ -106,7 +108,7 @@ export async function probeExitIp(container: string): Promise<string | null> {
   try {
     const res = await fetch(`${egressUrl}/fetch`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: egressAuthHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
         url: IP_CHECK_URL,
         method: "GET",
@@ -118,7 +120,7 @@ export async function probeExitIp(container: string): Promise<string | null> {
     })
     if (!res.ok) return null
     const text = (await res.text()).trim()
-    return /^[0-9a-fA-F.:]{3,45}$/.test(text) ? text : null
+    return isIP(text) !== 0 ? text : null
   } catch {
     return null
   }
@@ -155,6 +157,14 @@ export function registerSlot(db: Database, slot: number, config: string, exitIp:
   db.query("UPDATE proxies SET quota_until = NULL WHERE id = ?").run(id)
   writeSlotRow(db, slot, config, exitIp)
   return (db.query("SELECT * FROM proxies WHERE id = ?").get(id) as ProxyRow | null) ?? null
+}
+
+/** Register a running tunnel and promote it to the live exit (bumps epoch/rotation state). */
+export function activateTunnel(db: Database, slot: VpnSlot): ProxyRow | null {
+  const row = registerSlot(db, slot.slot, slot.config, slot.exitIp)
+  if (!row) return null
+  applyExit(db, row)
+  return row
 }
 
 // ---- burned exit IPs ----
@@ -288,7 +298,7 @@ export async function probeExitChat(container: string): Promise<{ status: number
   try {
     const res = await fetch(`${egressUrl}/fetch`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: egressAuthHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
         url: GATEWAY_CHAT,
         method: "POST",
@@ -347,6 +357,7 @@ async function startFreshSlotUnlocked(
   const cleanup = () => {
     docker(["rm", "-f", slotName(slot)], 20_000)
     db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(slotName(slot), GLUETUN_PORT)
+    db.query("UPDATE vpn_slots SET exit_ip = NULL, updated_at = datetime('now') WHERE slot = ?").run(slot)
   }
   const errorState = (message: string, exitIp: string | null = null): VpnSlot => ({
     slot,
@@ -438,6 +449,7 @@ export function stopSlot(db: Database, slot: number): void {
   const container = slotName(slot)
   docker(["rm", "-f", container], 20_000)
   db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(container, GLUETUN_PORT)
+  db.query("UPDATE vpn_slots SET exit_ip = NULL, updated_at = datetime('now') WHERE slot = ?").run(slot)
 }
 
 /** Snapshot of every slot: running containers first, then configured-but-stopped ones. */
@@ -558,7 +570,7 @@ export async function refreshBurnedTunnels(db: Database): Promise<VpnSlot[]> {
     const ipBurned = exitIp !== null && isExitIpBurned(db, exitIp)
     if (!quotaDrained && !ipBurned) continue
     log(`slot ${i}: exit ${exitIp ?? "?"} is drained — refreshing on a new config`)
-    const s = await rotateTunnel(db, row, { avoidExitIp: exitIp ?? undefined })
+    const s = await rotateTunnel(db, row, { avoidExitIp: exitIp ?? undefined, slot: i })
     if (s && s.status === "running") refreshed.push(s)
   }
   return refreshed
@@ -666,7 +678,7 @@ export async function rotateExit(
 export async function rotateTunnel(
   db: Database,
   current: ProxyRow | null,
-  opts: { avoidExitIp?: string } = {},
+  opts: { avoidExitIp?: string; slot?: number } = {},
 ): Promise<VpnSlot | null> {
   const configs = listOvpnConfigs()
   if (configs.length === 0) return null
@@ -677,7 +689,7 @@ export async function rotateTunnel(
     const row = readSlotRow(db, i)
     if (row && containerUsable(slotName(i))) used.add(row.config)
   }
-  let slot = 1
+  let slot = opts.slot ?? 1
   if (current) {
     const m = /^ulcode-vpn-(\d+)$/.exec(current.ip)
     if (m) slot = Number(m[1])

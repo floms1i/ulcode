@@ -5,8 +5,8 @@ FROM oven/bun:1-alpine
 WORKDIR /app
 COPY docker/egress/egress.ts ./egress.ts
 
-ENV EGRESS_PORT=8090
-EXPOSE 8090
+ENV EGRESS_PORT=28090
+EXPOSE 28090
 
 # Run as non-root to limit blast radius if the worker is compromised.
 USER bun

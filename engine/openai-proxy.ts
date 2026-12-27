@@ -1,10 +1,11 @@
 /**
  * ulcode/engine/openai-proxy.ts — the OpenAI-compatible /v1 forwarder.
  *
- * Client requests to /v1/chat/completions and /v1/models are forwarded to the upstream
- * gateway (OpenAI-compatible base URL) through the rotating exit pool. On a free-tier
- * limit (429) or a dead proxy, the exit IP, vault key, and session identity are rotated
- * and the call retried, so any OpenAI SDK client can point at ulcode and get quota-bypass.
+ * Client requests to /v1/chat/completions, /v1/completions, and /v1/models are forwarded to
+ * the upstream gateway (OpenAI-compatible base URL) through the rotating exit pool. On a
+ * free-tier limit (429) or a dead proxy, the exit IP, vault key, and session identity are
+ * rotated and the call retried, so any OpenAI SDK client can point at ulcode and get
+ * quota-bypass.
  *
  * Free-tier gate (reverse-engineered, see engine/harness.ts): the gateway only grants a free
  * bucket to requests that look like the real OpenCode CLI — CLI user-agent, a well-formed
@@ -14,7 +15,7 @@
  * still minted per attempt so the wire shape matches the CLI, but the real reset comes from
  * rotating to a fresh exit IP. Because the gate demands `stream: true`, non-streaming client
  * calls are dressed as streaming upstream and the SSE chunks are aggregated back into a
- * single JSON `chat.completion` response.
+ * single JSON response.
  */
 import { egressRaw } from "./egress-client.ts"
 import { proxyUrl } from "./validator.ts"
@@ -46,6 +47,23 @@ export interface ProxyChatOptions {
   maxAttempts?: number
 }
 
+type ProxyMode = "chat" | "completions"
+
+interface ModelConfig {
+  enabled: number
+  reasoning_effort: string | null
+}
+
+function lookupModel(db: Database, provider: string, modelId: string): ModelConfig | undefined {
+  if (!modelId) return undefined
+  return db
+    .query(
+      `SELECT enabled, reasoning_effort FROM models
+       WHERE provider_id = ? AND (model_id = ? OR model_id = ?) LIMIT 1`,
+    )
+    .get(provider, modelId, modelId.replace(/^[^/]+\//, "")) as ModelConfig | undefined
+}
+
 /**
  * Forward a chat-completions request with automatic IP + key + session rotation. Returns
  * the upstream Response verbatim on success when the client asked for a stream; aggregates
@@ -53,7 +71,16 @@ export interface ProxyChatOptions {
  * upstream error so the client sees a real OpenAI-shaped failure.
  */
 export async function proxyChat(db: Database, clientBody: unknown, opts: ProxyChatOptions = {}): Promise<Response> {
-  const url = `${upstreamBase()}/chat/completions`
+  return forward(db, clientBody, opts, "chat")
+}
+
+/** Forward a legacy /completions request through the same rotation engine. */
+export async function proxyCompletions(db: Database, clientBody: unknown, opts: ProxyChatOptions = {}): Promise<Response> {
+  return forward(db, clientBody, opts, "completions")
+}
+
+async function forward(db: Database, clientBody: unknown, opts: ProxyChatOptions, mode: ProxyMode): Promise<Response> {
+  const url = `${upstreamBase()}/${mode === "chat" ? "chat/completions" : "completions"}`
   const provider = opts.provider ?? "opencode"
   const maxAttempts = Math.max(1, opts.maxAttempts ?? 6)
   const usedKeys = new Set<number>()
@@ -63,21 +90,22 @@ export async function proxyChat(db: Database, clientBody: unknown, opts: ProxyCh
 
   const obj = (typeof clientBody === "object" && clientBody !== null ? clientBody : {}) as Record<string, unknown>
   const wantsStream = obj["stream"] === true
-
-  // Server-side default reasoning effort: when the model has one configured and the client
-  // did not send its own, inject it — so CLI users get the effort without configuring
-  // variants in opencode ("provider/model#variant").
   const modelId = typeof obj["model"] === "string" ? obj["model"] : ""
+
+  // Server-side model settings: a disabled model is not routable, and a configured reasoning
+  // effort is injected only when the client did not send its own.
+  const model = lookupModel(db, provider, modelId)
+  if (modelId && model && model.enabled === 0) {
+    return openaiError(404, `ulcode: model ${modelId} is disabled`, "model_not_found")
+  }
   if (modelId && obj["reasoning_effort"] === undefined && obj["reasoning"] === undefined && obj["thinking"] === undefined) {
-    const row = db
-      .query(`SELECT reasoning_effort FROM models WHERE provider_id = ? AND (model_id = ? OR model_id = ?)`)
-      .get(provider, modelId, modelId.replace(/^[^/]+\//, "")) as { reasoning_effort: string | null } | undefined
-    const effort = row?.reasoning_effort
-    if (effort && effort !== "default") obj["reasoning_effort"] = effort
+    const effort = model?.reasoning_effort
+    if (effort && effort !== "default") obj["reasoning_effort"] = effort === "off" ? "none" : effort
   }
 
-  // Dress the body up as a genuine CLI call (stream:true, tools, harness system tail).
-  const upstreamBody = dressRequestBody(obj)
+  // Dress the body up as a genuine CLI call (stream:true, tools, harness system tail). Legacy
+  // completions use `prompt` instead of `messages`, so only force its streaming mode.
+  const upstreamBody = mode === "chat" ? dressRequestBody(obj) : dressCompletionBody(obj)
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     // Secure a live exit that hasn't been tried yet this request and isn't inside a
@@ -135,7 +163,7 @@ export async function proxyChat(db: Database, clientBody: unknown, opts: ProxyCh
     // hung proxy from eating the whole request budget while still allowing slow exits.
     const attemptStarted = Date.now()
     console.log(
-      `[ulcode] /v1 chat attempt ${attempt}/${maxAttempts}: exit=${exit.ip}:${exit.port} key=${key ? key.id : "none"} stream=${wantsStream} sid=${sessionId.slice(0, 18)}`,
+      `[ulcode] /v1 ${mode} attempt ${attempt}/${maxAttempts}: exit=${exit.ip}:${exit.port} key=${key ? key.id : "none"} stream=${wantsStream} sid=${sessionId.slice(0, 18)}`,
     )
 
     let res: Response
@@ -156,15 +184,15 @@ export async function proxyChat(db: Database, clientBody: unknown, opts: ProxyCh
       if (!r.ok || r.proxy === null) return openaiError(503, `ulcode: exit failed and none remain: ${String(err)}`)
       continue
     }
-    console.log(`[ulcode] /v1 chat attempt ${attempt}: exit=${exit.ip}:${exit.port} -> HTTP ${res.status} in ${Date.now() - attemptStarted}ms`)
+    console.log(`[ulcode] /v1 ${mode} attempt ${attempt}: exit=${exit.ip}:${exit.port} -> HTTP ${res.status} in ${Date.now() - attemptStarted}ms`)
 
     // Success: this exit's free-tier bucket is live — clear any stale quota stamp, then hand
     // the upstream response straight back. If the client asked for JSON but the gate forced
-    // SSE upstream, aggregate the stream into one chat.completion object.
+    // SSE upstream, aggregate the stream into one JSON response.
     if (res.status === 200) {
       clearProxyQuota(db, exit.ip, exit.port)
       if (wantsStream) return res
-      return aggregateSseToJson(res, obj)
+      return mode === "chat" ? aggregateSseToJson(res, obj) : aggregateCompletionSseToJson(res, obj)
     }
 
     // Worker-level transport failure (dead proxy / connect timeout) arrives as a 5xx JSON
@@ -189,13 +217,13 @@ export async function proxyChat(db: Database, clientBody: unknown, opts: ProxyCh
       // exit being dead. Stamp the retry-after window so the rotator ranks fresh buckets
       // first, record the real exit IP as burned (so the same residential IP is not retried
       // via another config), avoid this host for this request, and let the next attempt
-      // rotate to a fresh IP + fresh session identity + next key.
+      // rotate to a fresh IP + fresh session identity. The key is per-exit-IP-free, so keep
+      // it available for the next exit instead of discarding it.
       const retryAfter = Number(res.headers.get("retry-after"))
       markProxyQuota(db, exit.ip, exit.port, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null)
       burnVpnExit(db, exit, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null)
       burnWarpExit(db, exit, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null)
       triedExits.add(exitIdentity(db, exit))
-      if (key) usedKeys.add(key.id)
       lastError = rebuild(text, res)
       continue
     }
@@ -212,20 +240,85 @@ export async function proxyChat(db: Database, clientBody: unknown, opts: ProxyCh
   return lastError ?? openaiError(429, "ulcode: all rotation attempts hit the free-tier limit")
 }
 
+/** Legacy completions request dressing: force upstream stream without touching `prompt`. */
+function dressCompletionBody(body: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...body }
+  out["stream"] = true
+  if (out["prompt"] === undefined) out["prompt"] = ""
+  return out
+}
+
+interface ToolCallDelta {
+  index?: number
+  id?: string
+  type?: string
+  function?: { name?: string; arguments?: string }
+}
+
+interface ChatChunk {
+  id?: string
+  created?: number
+  model?: string
+  usage?: unknown
+  choices?: Array<{
+    finish_reason?: string | null
+    delta?: {
+      role?: string
+      content?: string | null
+      reasoning?: string | null
+      reasoning_content?: string | null
+      tool_calls?: ToolCallDelta[]
+    }
+    message?: {
+      role?: string
+      content?: string | null
+      reasoning?: string | null
+      reasoning_content?: string | null
+      tool_calls?: ToolCallDelta[]
+    }
+  }>
+}
+
 /**
  * Aggregate an OpenAI SSE stream into a single non-streaming `chat.completion` JSON body.
  * Used when the client requested `stream: false` but the upstream gate requires streaming.
+ * Accumulates content, reasoning/reasoning_content, and streamed tool_calls (by index).
  */
 async function aggregateSseToJson(res: Response, requestBody: Record<string, unknown>): Promise<Response> {
   const text = await res.text().catch(() => "")
+  const jsonPassthrough = passthroughJson(text)
+  if (jsonPassthrough) return jsonPassthrough
+
   let id = `chatcmpl-${Date.now()}`
   let created = Math.floor(Date.now() / 1000)
   let model = typeof requestBody["model"] === "string" ? (requestBody["model"] as string) : "unknown"
   let content = ""
   let reasoning = ""
+  let reasoningContent = ""
   let finishReason: string | null = null
   let usage: unknown = undefined
   let role = "assistant"
+  const toolCalls = new Map<number, { id?: string; type: string; function: { name: string; arguments: string } }>()
+
+  const mergeToolCalls = (calls: ToolCallDelta[] | undefined) => {
+    if (!Array.isArray(calls)) return
+    for (let i = 0; i < calls.length; i++) {
+      const tc = calls[i]
+      if (!tc || typeof tc !== "object") continue
+      const idx = typeof tc.index === "number" ? tc.index : i
+      let acc = toolCalls.get(idx)
+      if (!acc) {
+        acc = { type: "function", function: { name: "", arguments: "" } }
+        toolCalls.set(idx, acc)
+      }
+      if (typeof tc.id === "string" && tc.id) acc.id = tc.id
+      if (typeof tc.type === "string" && tc.type) acc.type = tc.type
+      if (tc.function) {
+        if (typeof tc.function.name === "string") acc.function.name += tc.function.name
+        if (typeof tc.function.arguments === "string") acc.function.arguments += tc.function.arguments
+      }
+    }
+  }
 
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -233,17 +326,7 @@ async function aggregateSseToJson(res: Response, requestBody: Record<string, unk
     const data = line.slice(5).trim()
     if (!data || data === "[DONE]") continue
     try {
-      const chunk = JSON.parse(data) as {
-        id?: string
-        created?: number
-        model?: string
-        usage?: unknown
-        choices?: Array<{
-          finish_reason?: string | null
-          delta?: { role?: string; content?: string | null; reasoning?: string | null }
-          message?: { role?: string; content?: string | null; reasoning?: string | null }
-        }>
-      }
+      const chunk = JSON.parse(data) as ChatChunk
       if (typeof chunk.id === "string" && chunk.id) id = chunk.id
       if (typeof chunk.created === "number") created = chunk.created
       if (typeof chunk.model === "string" && chunk.model) model = chunk.model
@@ -256,6 +339,8 @@ async function aggregateSseToJson(res: Response, requestBody: Record<string, unk
           if (typeof delta.role === "string") role = delta.role
           if (typeof delta.content === "string") content += delta.content
           if (typeof delta.reasoning === "string") reasoning += delta.reasoning
+          if (typeof delta.reasoning_content === "string") reasoningContent += delta.reasoning_content
+          mergeToolCalls(delta.tool_calls)
         }
       }
     } catch {
@@ -265,6 +350,17 @@ async function aggregateSseToJson(res: Response, requestBody: Record<string, unk
 
   const message: Record<string, unknown> = { role, content: content || null }
   if (reasoning) message["reasoning"] = reasoning
+  if (reasoningContent) message["reasoning_content"] = reasoningContent
+  if (toolCalls.size > 0) {
+    message["tool_calls"] = [...toolCalls.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([index, tc]) => ({
+        index,
+        id: tc.id ?? `call_${index}`,
+        type: tc.type,
+        function: tc.function,
+      }))
+  }
   const completion = {
     id,
     object: "chat.completion",
@@ -274,6 +370,69 @@ async function aggregateSseToJson(res: Response, requestBody: Record<string, unk
     ...(usage ? { usage } : {}),
   }
   return new Response(JSON.stringify(completion), { status: 200, headers: JSON_HEADERS })
+}
+
+/** Aggregate a legacy text-completion SSE stream into one `text_completion` JSON body. */
+async function aggregateCompletionSseToJson(res: Response, requestBody: Record<string, unknown>): Promise<Response> {
+  const text = await res.text().catch(() => "")
+  const jsonPassthrough = passthroughJson(text)
+  if (jsonPassthrough) return jsonPassthrough
+
+  let id = `cmpl-${Date.now()}`
+  let created = Math.floor(Date.now() / 1000)
+  let model = typeof requestBody["model"] === "string" ? (requestBody["model"] as string) : "unknown"
+  let completion = ""
+  let finishReason: string | null = null
+  let usage: unknown = undefined
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line.startsWith("data:")) continue
+    const data = line.slice(5).trim()
+    if (!data || data === "[DONE]") continue
+    try {
+      const chunk = JSON.parse(data) as {
+        id?: string
+        created?: number
+        model?: string
+        usage?: unknown
+        choices?: Array<{ text?: string; finish_reason?: string | null }>
+      }
+      if (typeof chunk.id === "string" && chunk.id) id = chunk.id
+      if (typeof chunk.created === "number") created = chunk.created
+      if (typeof chunk.model === "string" && chunk.model) model = chunk.model
+      if (chunk.usage) usage = chunk.usage
+      const c = chunk.choices?.[0]
+      if (c) {
+        if (typeof c.finish_reason === "string") finishReason = c.finish_reason
+        if (typeof c.text === "string") completion += c.text
+      }
+    } catch {
+      // ignore malformed chunk lines
+    }
+  }
+
+  const body = {
+    id,
+    object: "text_completion",
+    created,
+    model,
+    choices: [{ text: completion, index: 0, logprobs: null, finish_reason: finishReason ?? "stop" }],
+    ...(usage ? { usage } : {}),
+  }
+  return new Response(JSON.stringify(body), { status: 200, headers: JSON_HEADERS })
+}
+
+/** If an upstream returned a plain JSON body despite stream:true, pass it through untouched. */
+function passthroughJson(text: string): Response | null {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith("{")) return null
+  try {
+    JSON.parse(trimmed)
+    return new Response(trimmed, { status: 200, headers: JSON_HEADERS })
+  } catch {
+    return null
+  }
 }
 
 /** Rebuild a fresh Response from already-read text (the original body is consumed). */

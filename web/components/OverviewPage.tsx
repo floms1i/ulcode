@@ -64,8 +64,13 @@ export default function OverviewPage({ status, warp, vpn, summary, onGo }: Props
   async function cycle() {
     setBusy(true)
     try {
-      await api.autopilotCycle()
-      setMsg({ text: "Cycle finished — pools refreshed and rotated.", tone: "success" })
+      const r = await api.autopilotCycle()
+      setAp(r.autopilot)
+      if (r.autopilot.lastError) {
+        setMsg({ text: `Cycle finished with error: ${r.autopilot.lastError}`, tone: "error" })
+      } else {
+        setMsg({ text: "Cycle finished — pools refreshed and rotated.", tone: "success" })
+      }
     } catch (err) {
       setMsg({ text: err instanceof Error ? err.message : String(err), tone: "error" })
     } finally {
@@ -80,6 +85,8 @@ export default function OverviewPage({ status, warp, vpn, summary, onGo }: Props
       else await api.autopilotStart()
       const r = await api.autopilotStatus()
       setAp(r.autopilot)
+    } catch (err) {
+      setMsg({ text: err instanceof Error ? err.message : String(err), tone: "error" })
     } finally {
       setBusy(false)
     }

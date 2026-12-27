@@ -7,6 +7,7 @@ import { Hono } from "hono"
 import { models, summary, syncFromGateway, toggle } from "../engine/models.ts"
 import { testAll, testModel } from "../engine/quota-test.ts"
 import { setModelEffort } from "../db.ts"
+import { jsonObject } from "./body.ts"
 import type { Database } from "bun:sqlite"
 
 export function modelRoutes(db: Database): Hono {
@@ -33,8 +34,8 @@ export function modelRoutes(db: Database): Hono {
 
   // POST /api/models/test — probe every (or only free) model for quota limits.
   app.post("/test", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
-    const result = await testAll(db, { freeOnly: body.freeOnly === true })
+    const body = await jsonObject(c)
+    const result = await testAll(db, { freeOnly: body["freeOnly"] === true })
     return c.json({
       ok: true,
       tested: result.tested,
@@ -56,10 +57,10 @@ export function modelRoutes(db: Database): Hono {
   app.post("/:provider/:model/toggle", async (c) => {
     const provider = c.req.param("provider")
     const model = c.req.param("model")
-    const body = await c.req.json().catch(() => ({}))
-    const enabled = body.enabled !== false
-    toggle(db, provider, model, enabled)
-    return c.json({ ok: true, provider, model, enabled })
+    const body = await jsonObject(c)
+    const enabled = body["enabled"] !== false
+    const ok = toggle(db, provider, model, enabled)
+    return c.json({ ok, provider, model, enabled }, ok ? 200 : 404)
   })
 
   // POST /api/models/:provider/:model/effort — set the server-side default reasoning effort
@@ -67,9 +68,9 @@ export function modelRoutes(db: Database): Hono {
   app.post("/:provider/:model/effort", async (c) => {
     const provider = c.req.param("provider")
     const model = c.req.param("model")
-    const body = await c.req.json().catch(() => ({}))
+    const body = await jsonObject(c)
     const allowed = new Set(["default", "off", "low", "medium", "high", "max"])
-    const effort = typeof body.effort === "string" ? body.effort : ""
+    const effort = typeof body["effort"] === "string" ? body["effort"] : ""
     if (!allowed.has(effort)) {
       return c.json({ ok: false, error: `effort must be one of: ${[...allowed].join(", ")}` }, 400)
     }

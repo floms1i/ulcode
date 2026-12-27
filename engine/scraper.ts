@@ -49,7 +49,13 @@ export interface ScrapeOutcome {
 }
 
 function isIp(v: string): boolean {
-  return /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(v)
+  const parts = v.split(".")
+  if (parts.length !== 4) return false
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)
+}
+
+function isValidPort(port: number): boolean {
+  return Number.isInteger(port) && port > 0 && port <= 65535
 }
 
 /** A parsed proxy entry; username/password are present only for credential-suffixed sources. */
@@ -69,7 +75,7 @@ function parseLines(raw: string, source: string, withAuth: boolean): ParsedProxy
     if (parts.length < 2) continue
     const ip = parts[0]
     const port = Number(parts[1])
-    if (!isIp(ip) || !Number.isFinite(port) || port <= 0 || port > 65535) continue
+    if (!ip || !isIp(ip) || !isValidPort(port)) continue
     if (withAuth && parts.length >= 4) out.push({ ip, port, username: parts[2], password: parts[3] })
     else out.push({ ip, port })
   }
@@ -88,7 +94,7 @@ function parseCsv(raw: string, source: string) {
     const cols = lines[i].split(",").map((c) => c.trim())
     const ip = useHeader ? cols[ipIdx] : cols[0]
     const port = Number(useHeader ? cols[portIdx] : cols[1])
-    if (ip && isIp(ip) && Number.isFinite(port) && port > 0) out.push({ ip, port })
+    if (ip && isIp(ip) && isValidPort(port)) out.push({ ip, port })
   }
   return out
 }
@@ -102,9 +108,9 @@ function parseJsonArray(raw: string) {
       if (typeof item === "string") out.push(...parseLines(item, "", false))
       else if (item && typeof item === "object") {
         const r = item as Record<string, unknown>
-        const ip = String(r["ip"] ?? r["address"] ?? r["host"] ?? "")
+        const ip = String(r["ip"] ?? r["address"] ?? r["host"] ?? "").trim()
         const port = Number(r["port"] ?? 0)
-        if (ip && isIp(ip) && port > 0) out.push({ ip, port })
+        if (ip && isIp(ip) && isValidPort(port)) out.push({ ip, port })
       }
     }
     return out
@@ -119,9 +125,9 @@ function parseJsonObject(raw: string) {
     const list = Array.isArray(data["data"]) ? (data["data"] as Record<string, unknown>[]) : []
     const out: ParsedProxy[] = []
     for (const r of list) {
-      const ip = String(r["ip"] ?? r["address"] ?? "")
+      const ip = String(r["ip"] ?? r["address"] ?? "").trim()
       const port = Number(r["port"] ?? 0)
-      if (ip && isIp(ip) && port > 0) out.push({ ip, port })
+      if (ip && isIp(ip) && isValidPort(port)) out.push({ ip, port })
     }
     return out
   } catch {

@@ -4,18 +4,19 @@
  * exit-IP + key rotation happens underneath, transparently.
  */
 import { Hono } from "hono"
-import { proxyChat, proxyModels } from "../engine/openai-proxy.ts"
+import { proxyChat, proxyCompletions, proxyModels } from "../engine/openai-proxy.ts"
 import { models } from "../engine/models.ts"
 import { resolveAccessToken, listAccessTokens, mintAccessToken, setTokenRevoked, removeAccessToken } from "../engine/access-vault.ts"
+import { jsonObject } from "./body.ts"
 import type { Database } from "bun:sqlite"
 
 export function openaiRoutes(db: Database): Hono {
   const app = new Hono()
 
-  // POST /v1/tokens — self-service: take an access token (plaintext shown once).
+  // POST /v1/tokens — operator-only: take an access token (plaintext shown once).
   app.post("/tokens", async (c) => {
-    const body = await c.req.json().catch(() => ({}))
-    const label = typeof body.label === "string" && body.label.trim() ? body.label.trim() : "coding cli"
+    const body = await jsonObject(c)
+    const label = typeof body["label"] === "string" && body["label"].trim() ? body["label"].trim() : "coding cli"
     const { token, row } = mintAccessToken(db, label)
     return c.json({ ok: true, token, ...row }, 201)
   })
@@ -26,8 +27,8 @@ export function openaiRoutes(db: Database): Hono {
   // POST /v1/tokens/:id/lock — revoke or re-enable a token.
   app.post("/tokens/:id/lock", async (c) => {
     const id = Number(c.req.param("id"))
-    const body = await c.req.json().catch(() => ({}))
-    const ok = setTokenRevoked(db, id, body.revoked !== false)
+    const body = await jsonObject(c)
+    const ok = setTokenRevoked(db, id, body["revoked"] !== false)
     return c.json({ ok }, ok ? 200 : 404)
   })
 
@@ -52,7 +53,7 @@ export function openaiRoutes(db: Database): Hono {
         401,
       )
     }
-    const fallback = models(db, {}).map((m) => ({ id: m.model_id, name: m.name }))
+    const fallback = models(db, { enabledOnly: true }).map((m) => ({ id: m.model_id, name: m.name }))
     return proxyModels(db, fallback)
   })
 
@@ -107,7 +108,12 @@ export function openaiRoutes(db: Database): Hono {
     } catch {
       return c.json({ error: { message: "ulcode: invalid JSON body", type: "invalid_request_error" } }, 400)
     }
-    return proxyChat(db, body, { clientAuth: c.req.header("authorization") ?? null })
+    const maxAttemptsHeader = c.req.header("x-ulcode-max-attempts")
+    const maxAttempts = maxAttemptsHeader ? Number(maxAttemptsHeader) : undefined
+    return proxyCompletions(db, body, {
+      clientAuth: c.req.header("authorization") ?? null,
+      maxAttempts: Number.isFinite(maxAttempts) ? maxAttempts : undefined,
+    })
   })
 
   return app

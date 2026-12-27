@@ -9,6 +9,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": "http://localhost:20789",
+      "/v1": "http://localhost:20789",
     },
   },
   build: {

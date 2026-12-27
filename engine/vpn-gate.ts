@@ -12,7 +12,7 @@
  * reads the observed exit IP, chat-probes it, and only then registers it in the pool.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
-import { basename, join } from "node:path"
+import { basename, join, resolve, sep } from "node:path"
 import { egress } from "./egress-client.ts"
 import type { Database } from "bun:sqlite"
 
@@ -20,6 +20,8 @@ import type { Database } from "bun:sqlite"
 const VPN_GATE_URL = process.env["ULCODE_VPNGATE_URL"] ?? "https://www.vpngate.net/api/iphone/"
 /** Where auto-replenished configs are written. */
 export const AUTO_OVPN_DIR = process.env["ULCODE_OVPN_AUTO_DIR"] ?? "/root/ulcode/ovpn-auto"
+/** Static verified config directory owned by vpn-pool; included in duplicate detection. */
+const STATIC_OVPN_DIR = process.env["ULCODE_OVPN_DIR"] ?? "/root/ovpn-jp/alive"
 /** Max configs written per replenish call. */
 const DEFAULT_MAX_NEW = Number(process.env["ULCODE_VPNGATE_MAX"] ?? 40)
 /** Countries to prefer (in order); empty means any country. */
@@ -65,9 +67,12 @@ function parseCsvLine(line: string): string[] {
 
 /** Parse the VPN Gate CSV body into server entries (skips the `*` footer lines). */
 export function parseVpnGateCsv(text: string): VpnGateServer[] {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0 && !l.startsWith("*"))
+  const lines = text
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0 && !l.startsWith("*"))
   if (lines.length < 2) return []
-  const header = parseCsvLine(lines[0].replace(/^#/, ""))
+  const header = parseCsvLine((lines[0] ?? "").replace(/^\uFEFF/, "").replace(/^#/, ""))
   const col = (name: string) => header.findIndex((h) => h.trim() === name)
   const iHost = col("HostName")
   const iIp = col("IP")
@@ -127,10 +132,25 @@ function existingRemotes(dirs: string[]): Set<string> {
   return out
 }
 
-/** Stable file name for a VPN Gate server, carrying its remote endpoint. */
+/** Sanitize an untrusted CSV component into a path-safe filename token. */
+function safeFilePart(value: string, fallback: string, max = 48): string {
+  const cleaned = value
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[._-]+|[._-]+$/g, "")
+    .slice(0, max)
+  return cleaned || fallback
+}
+
+/** Stable, path-safe file name for a VPN Gate server, carrying its remote endpoint. */
 function fileNameFor(s: VpnGateServer): string {
-  const host = s.hostname.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 40)
-  return `vg_${s.countryCode || "XX"}_${host}_${s.remoteHost}_${s.remotePort}_${s.proto}.ovpn`.replace(/\s+/g, "_")
+  const country = safeFilePart(s.countryCode, "XX", 8).toUpperCase()
+  const host = safeFilePart(s.hostname, "host", 40)
+  const remote = safeFilePart(s.remoteHost, "remote", 48)
+  const port = Number.isFinite(s.remotePort) && s.remotePort > 0 ? Math.floor(s.remotePort) : 0
+  const proto = safeFilePart(s.proto, "udp", 12).toLowerCase()
+  return `vg_${country}_${host}_${remote}_${port}_${proto}.ovpn`
 }
 
 /**
@@ -166,7 +186,7 @@ export async function replenishOvpnConfigs(
     if (servers.length === 0) return { fetched: 0, written: 0, skipped: 0, error: "no VPN Gate servers parsed" }
 
     mkdirSync(AUTO_OVPN_DIR, { recursive: true })
-    const known = existingRemotes([AUTO_OVPN_DIR, ...(opts.userDir ? [opts.userDir] : [])])
+    const known = existingRemotes([AUTO_OVPN_DIR, STATIC_OVPN_DIR, ...(opts.userDir ? [opts.userDir] : [])])
     const rank = (s: VpnGateServer) => {
       const idx = PREFERRED_COUNTRIES.indexOf(s.countryCode)
       return idx >= 0 ? idx : PREFERRED_COUNTRIES.length
@@ -196,7 +216,19 @@ export async function replenishOvpnConfigs(
       if (!/^\s*auth-user-pass\s*$/m.test(cfg)) {
         cfg += "\nauth-user-pass\n"
       }
-      const file = join(AUTO_OVPN_DIR, fileNameFor(s))
+      const name = fileNameFor(s)
+      const file = join(AUTO_OVPN_DIR, name)
+      const baseDir = resolve(AUTO_OVPN_DIR)
+      // Defense in depth: reject anything that resolves outside the auto-config directory.
+      if (
+        basename(name) !== name ||
+        name === "." ||
+        name === ".." ||
+        !resolve(file).startsWith(baseDir + sep)
+      ) {
+        skipped++
+        continue
+      }
       writeFileSync(file, cfg, "utf8")
       known.add(remoteKey)
       written++
