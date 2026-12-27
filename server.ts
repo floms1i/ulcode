@@ -5,10 +5,10 @@
  * ready the moment the first request arrives.
  */
 import { serveStatic } from "hono/bun"
-import { Hono } from "hono"
+import { Hono, type Context } from "hono"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
-import { setCookie } from "hono/cookie"
+import { getCookie, setCookie } from "hono/cookie"
 import { openDb } from "./db.ts"
 import { syncFromGateway } from "./engine/models.ts"
 import { startAutoPilot } from "./engine/autopilot.ts"
@@ -80,10 +80,11 @@ const server = Bun.serve({
   fetch: app.fetch,
 })
 
-function authed(c: { req: { header: (n: string) => string | undefined } & { raw?: unknown } }): boolean {
-  const h = c.req.header("authorization")
-  const bearer = h?.startsWith("Bearer ") ? h.slice(7) : undefined
-  return checkSession(db, bearer)
+function authed(c: Context): boolean {
+  // Session rides an httpOnly cookie (browser) or a Bearer token (API/script use).
+  const bearer = c.req.header("authorization")
+  const token = bearer?.startsWith("Bearer ") ? bearer.slice(7) : undefined
+  return checkSession(db, token ?? getCookie(c, COOKIE))
 }
 
 // /api/auth/* — login, logout, session state, password change.
