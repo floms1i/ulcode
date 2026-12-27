@@ -1,0 +1,22 @@
+# Example WireGuard/WARP wireproxy config for ulcode.
+# Copy to wireproxy.conf and fill in PrivateKey (and optionally the interface addresses)
+# from your own Cloudflare WARP registration. Never commit the filled-in file.
+
+[Interface]
+# IPv4 + IPv6 addresses assigned to your WARP registration (from wgcf profile).
+Address = 172.16.0.2/32, 2606:4700:110:8ee3:10a1:39a5:bcce:54e8/128
+PrivateKey = REPLACE_WITH_WARP_PRIVATE_KEY
+DNS = 1.1.1.1
+MTU = 1280
+
+[Peer]
+# Cloudflare WARP peer. Use the public key and endpoint from your own wgcf profile.
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+Endpoint = 162.159.192.1:2408
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 15
+
+[HTTP]
+# Must listen on all interfaces inside the container; the app reaches it as
+# http://ulcode-warp-N:24001 over the ulcode_ulcode-net Docker network.
+BindAddress = 0.0.0.0:24001

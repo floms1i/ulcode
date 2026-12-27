@@ -36,6 +36,8 @@ ulcode/
   server.ts              # Hono app + Bun.serve on :20789, serves web/dist
   paths.ts               # project-local runtime path resolution (env-overridable)
   db.ts                  # SQLite schema + queries (proxies, apikeys, models, rotation_state)
+  .env.example           # template for the egress token and optional overrides
+  warp/                  # WARP onboarding: register.ts, wireproxy.conf.example, README.md
   engine/
     egress-client.ts     # the single door: Docker worker primary, host fallback
     scraper.ts           # pull + parse proxy lists from the platform registry
@@ -60,6 +62,7 @@ ulcode/
       Dockerfile         # oven/bun:1-alpine, non-root
   docker-compose.yml     # app + egress services, limits, restart, healthchecks
   Dockerfile             # app image
+  docker/app-entrypoint.sh  # chowns mounted dirs, drops privileges, keeps socket group
   web/                   # dashboard (flat, no src/)
     main.tsx  App.tsx  api.ts  index.css  index.html
     components/  ui.tsx  OverviewPage.tsx  ExitsPage.tsx  TokensPage.tsx
@@ -73,7 +76,13 @@ ulcode/
 
 ```bash
 # Required shared secret between the app and the internal egress worker.
-echo "ULCODE_EGRESS_TOKEN=$(openssl rand -hex 32)" > .env
+cp .env.example .env
+# Edit .env and set ULCODE_EGRESS_TOKEN (e.g. `openssl rand -hex 32`).
+# .env is git-ignored.
+
+# Host directories for WARP/VPN runtime assets (project-local, git-ignored).
+mkdir -p warp ovpn ovpn-auto
+
 docker compose up --build
 # dashboard + API: http://localhost:20789
 # egress worker:   internal Docker network only (no host port published)
@@ -82,18 +91,37 @@ docker compose up --build
 All runtime config paths are project-local (relative to the repository root), never tied to a
 machine-specific home directory. The app container mounts the Docker socket and these host
 directories at `/app/warp`, `/app/ovpn`, and `/app/ovpn-auto` so it can manage sibling
-`ulcode-warp-*`/`ulcode-vpn-*` containers. Before the first boot, create them and ensure
-`ovpn-auto/` is writable by the app user (uid 1000 in the image):
-
-```bash
-mkdir -p warp ovpn ovpn-auto
-# Optional: if your host user is not uid 1000
-# chown -R 1000:1000 ovpn-auto
-```
+`ulcode-warp-*`/`ulcode-vpn-*` containers. The container entrypoint runs as root only long
+enough to `chown` `/data` and `/app/ovpn-auto` to the app user (uid 1000), then drops
+privileges to `bun` while preserving the Docker socket group, so first-boot VPN Gate
+replenishment does not hit `EACCES`.
 
 Use `DOCKER_GID`, `ULCODE_WARP_HOST_DIR`, `ULCODE_OVPN_HOST_DIR`, and
 `ULCODE_OVPN_AUTO_HOST_DIR` to override the host directories. Set `ULCODE_WARP_POOL=0`
 and/or `ULCODE_VPN_POOL=0` to run without those pools.
+
+#### WARP onboarding
+
+WARP needs a local `wireproxy` binary and a WireGuard registration config in `./warp/`:
+
+```bash
+# 1. Download the wireproxy binary (linux/amd64 example; see warp/README.md).
+curl -L -o warp/wireproxy \
+  https://github.com/vaibhavkhulkar/wireproxy/releases/latest/download/wireproxy-linux-amd64
+chmod +x warp/wireproxy
+
+# 2. Register a WARP identity and generate warp/wireproxy.conf.
+bun run warp/register.ts
+
+# 3. Smoke-test the tunnel locally.
+./warp/wireproxy -c warp/wireproxy.conf &
+curl -x http://127.0.0.1:24001 https://api64.ipify.org
+```
+
+`warp/wireproxy.conf.example` documents the required `[Interface]` / `[Peer]` / `[HTTP]`
+sections, and `warp/README.md` covers the registration flow, the default peer key/endpoint,
+and known wireproxy limitations. Never commit `wireproxy`, `wireproxy.conf`, or
+`profile.json`.
 
 ### Without Docker (host fallback)
 
@@ -227,9 +255,14 @@ each fresh session gets the full ~39-request bucket; ~40% of reconnects land on 
 Docker network as the egress worker (`ulcode_ulcode-net`), exposed as an HTTP proxy on
 `:24001`. Each slot is a separate WireGuard session, so slots get distinct IPv6s even when
 they share one registration. A slot is only registered after a disposable-session chat probe
-returns 200; a 429 burns the real egress IPv6 and the slot immediately reconnects for a new
-one. The egress IPv6 is read via an IPv6-preferring check (`api64.ipify.org`) — WARP's IPv4
-is shared across all sessions and already burned, so the probe requires an IPv6 result.
+returns 200; a 429 burns the real egress IP and the slot immediately reconnects for a new
+session.
+
+Exit-IP discovery tries the IPv6-preferring check (`api64.ipify.org`) first and falls back to
+`api.ipify.org`. Either IPv4 or IPv6 proves the tunnel is alive; the gateway chat probe is the
+authority on whether that exit is fresh. This matters because wireproxy v1.1.3 does not always
+return IPv6 through its HTTP proxy (see `warp/README.md` for the known resolver / IPv6-literal
+limitations).
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -311,6 +344,7 @@ bears; when every key is depleted it falls back to anonymous (IP-only) bypass.
 | `ULCODE_WIREPROXY_CONF` | `./warp/wireproxy.conf` (project root) | WireGuard registration config |
 | `ULCODE_WARP_HOST_DIR` | `./warp` | host directory mounted at `/app/warp` by Compose |
 | `ULCODE_WARP_IP_CHECK` | `https://api64.ipify.org` | IPv6-preferring exit IP check |
+| `ULCODE_WARP_IP_CHECK_V4` | `https://api.ipify.org` | IPv4 fallback exit IP check for WARP slots |
 | `ULCODE_VPN_POOL` | `1` | set `0` to disable the gluetun VPN tunnel pool |
 | `ULCODE_VPN_SLOTS` | `4` (pool boots `2`) | max VPN tunnel slots |
 | `ULCODE_OVPN_DIR` | `./ovpn` (project root) | verified `.ovpn` config directory |

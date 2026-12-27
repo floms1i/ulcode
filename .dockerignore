@@ -10,7 +10,10 @@ web/dist
 .env
 .env.*
 *.log
-warp
+warp/*
+!warp/README.md
+!warp/register.ts
+!warp/wireproxy.conf.example
 ovpn
 ovpn-auto
 *.ovpn

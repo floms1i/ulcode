@@ -1,3 +1,8 @@
+# local secrets
+.env
+.env.*
+!.env.example
+
 # runtime data
 *.sqlite
 *.sqlite-shm
@@ -8,7 +13,10 @@
 ovpn/
 ovpn-auto/
 *.ovpn
-warp/
+warp/*
+!warp/README.md
+!warp/register.ts
+!warp/wireproxy.conf.example
 profile.json
 wireproxy.conf
 

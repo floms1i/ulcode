@@ -38,10 +38,14 @@ const WARP_PORT = Number(process.env["ULCODE_WARP_PORT"] ?? 24001)
 const NAME_PREFIX = "ulcode-warp-"
 /** How many WARP tunnels may run at once. */
 export const MAX_WARP_SLOTS = Number(process.env["ULCODE_WARP_SLOTS"] ?? 4)
-/** Public egress check URL used to read the exit IP once the tunnel is up. For WARP this
- * must prefer IPv6 (`api64.ipify.org`): the gateway sees WARP's unique per-session IPv6,
- * while WARP's IPv4 is shared across sessions and therefore already burned. */
+/** Public egress check URL used to read the exit IP once the tunnel is up. Prefer an
+ * IPv6-preferring endpoint (`api64.ipify.org`): the gateway sees WARP's unique per-session
+ * IPv6, while WARP's IPv4 is shared across sessions and therefore already burned. The probe
+ * accepts IPv4 as a liveness signal too (wireproxy can fall back to IPv4 depending on host
+ * networking/DNS), then the gateway chat probe decides whether the exit is actually fresh. */
 const IP_CHECK_URL = process.env["ULCODE_WARP_IP_CHECK"] ?? "https://api64.ipify.org"
+/** Fallback IPv4 check when the primary IPv6-preferring endpoint is unreachable. */
+const IP_CHECK_FALLBACK_URL = process.env["ULCODE_WARP_IP_CHECK_V4"] ?? "https://api.ipify.org"
 const CONNECT_TIMEOUT_MS = 25_000
 
 export interface WarpSlot {
@@ -74,33 +78,34 @@ function containerRunning(name: string): boolean {
 }
 
 /**
- * Read the exit IPv6 through a running WARP container's HTTP proxy, via the egress worker.
- * Uses the IPv6-preferring check URL: the gateway's free bucket for WARP is keyed to the
- * per-session IPv6, not the shared WARP IPv4.
+ * Read the exit IP through a running WARP container's HTTP proxy, via the egress worker.
+ * Tries the IPv6-preferring endpoint first, then an IPv4 fallback. Either family proves the
+ * tunnel is alive; the gateway chat probe is the authority on whether that exit is fresh.
  */
 export async function probeWarpExitIp(container: string): Promise<string | null> {
   const egressUrl = process.env["ULCODE_EGRESS_URL"] ?? "http://localhost:28090"
-  try {
-    const res = await fetch(`${egressUrl}/fetch`, {
-      method: "POST",
-      headers: egressAuthHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({
-        url: IP_CHECK_URL,
-        method: "GET",
-        proxy: `http://${container}:${WARP_PORT}`,
-        timeoutMs: 8_000,
-        raw: true,
-      }),
-      signal: AbortSignal.timeout(15_000),
-    })
-    if (!res.ok) return null
-    const text = (await res.text()).trim()
-    // Require an IPv6 address (contains a colon): a bare IPv4 here would be WARP's shared
-    // address, which the gateway has already burned for everyone.
-    return isIP(text) === 6 ? text : null
-  } catch {
-    return null
+  for (const url of [IP_CHECK_URL, IP_CHECK_FALLBACK_URL]) {
+    try {
+      const res = await fetch(`${egressUrl}/fetch`, {
+        method: "POST",
+        headers: egressAuthHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          url,
+          method: "GET",
+          proxy: `http://${container}:${WARP_PORT}`,
+          timeoutMs: 12_000,
+          raw: true,
+        }),
+        signal: AbortSignal.timeout(20_000),
+      })
+      if (!res.ok) continue
+      const text = (await res.text()).trim()
+      if (isIP(text) !== 0) return text
+    } catch {
+      /* try next check endpoint */
+    }
   }
+  return null
 }
 
 /**
@@ -184,8 +189,10 @@ async function startWarpSlot(slot: number): Promise<WarpSlot> {
       return state
     }
   }
+  const logs = docker(["logs", "--tail", "4", container], 10_000)
+  const detail = (logs.err || logs.out).split("\n").filter(Boolean).pop() ?? ""
   state.status = "error"
-  state.message = "timeout waiting for WARP tunnel"
+  state.message = `timeout waiting for WARP tunnel${detail ? `: ${detail.slice(0, 180)}` : ""}`
   docker(["rm", "-f", container], 20_000)
   return state
 }
@@ -195,7 +202,9 @@ async function startWarpSlot(slot: number): Promise<WarpSlot> {
  * drained one answers 429 FreeUsageLimitError. A WARP tunnel is not trusted until the gateway
  * answers it.
  */
-export async function probeWarpChat(container: string): Promise<{ status: number; retryAfter: number | null }> {
+export async function probeWarpChat(
+  container: string,
+): Promise<{ status: number; retryAfter: number | null; error?: string }> {
   const egressUrl = process.env["ULCODE_EGRESS_URL"] ?? "http://localhost:28090"
   const body = JSON.stringify(
     dressRequestBody({
@@ -221,10 +230,15 @@ export async function probeWarpChat(container: string): Promise<{ status: number
       signal: AbortSignal.timeout(35_000),
     })
     const ra = Number(res.headers.get("retry-after"))
-    await res.body?.cancel().catch(() => {})
-    return { status: res.status, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null }
-  } catch {
-    return { status: 0, retryAfter: null }
+    const errText = res.ok ? "" : (await res.text().catch(() => "")).slice(0, 160)
+    if (res.ok) await res.body?.cancel().catch(() => {})
+    return {
+      status: res.status,
+      retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null,
+      ...(errText ? { error: errText } : {}),
+    }
+  } catch (err) {
+    return { status: 0, retryAfter: null, error: err instanceof Error ? err.message : String(err) }
   }
 }
 
@@ -328,8 +342,12 @@ async function rollWarpSlotUnlocked(
       log(`slot ${slot}: exit ${s.exitIp} refused 429 — burned ${probe.retryAfter ?? 3600}s, rolling again`)
       last = { ...s, status: "error", message: `exit ${s.exitIp} refused (429)` }
     } else {
-      log(`slot ${slot}: exit ${s.exitIp} chat probe failed (HTTP ${probe.status})`)
-      last = { ...s, status: "error", message: `chat probe failed (HTTP ${probe.status})` }
+      log(`slot ${slot}: exit ${s.exitIp} chat probe failed (HTTP ${probe.status})${probe.error ? `: ${probe.error}` : ""}`)
+      last = {
+        ...s,
+        status: "error",
+        message: `chat probe failed (HTTP ${probe.status})${probe.error ? `: ${probe.error.slice(0, 160)}` : ""}`,
+      }
     }
     docker(["rm", "-f", container], 20_000)
     db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(container, WARP_PORT)
