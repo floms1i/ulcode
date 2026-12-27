@@ -14,14 +14,15 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { basename, join, resolve, sep } from "node:path"
 import { egress } from "./egress-client.ts"
+import { projectPath } from "../paths.ts"
 import type { Database } from "bun:sqlite"
 
 /** VPN Gate's plain-text server list (CSV with base64-encoded OpenVPN configs). */
 const VPN_GATE_URL = process.env["ULCODE_VPNGATE_URL"] ?? "https://www.vpngate.net/api/iphone/"
-/** Where auto-replenished configs are written. */
-export const AUTO_OVPN_DIR = process.env["ULCODE_OVPN_AUTO_DIR"] ?? "/root/ulcode/ovpn-auto"
+/** Where auto-replenished configs are written (project-local `ovpn-auto/` by default). */
+export const AUTO_OVPN_DIR = projectPath("ULCODE_OVPN_AUTO_DIR", "ovpn-auto")
 /** Static verified config directory owned by vpn-pool; included in duplicate detection. */
-const STATIC_OVPN_DIR = process.env["ULCODE_OVPN_DIR"] ?? "/root/ovpn-jp/alive"
+const STATIC_OVPN_DIR = projectPath("ULCODE_OVPN_DIR", "ovpn")
 /** Max configs written per replenish call. */
 const DEFAULT_MAX_NEW = Number(process.env["ULCODE_VPNGATE_MAX"] ?? 40)
 /** Countries to prefer (in order); empty means any country. */

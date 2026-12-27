@@ -5,9 +5,9 @@
 *.sqlite-journal
 
 # tunnel configs & secrets
+ovpn/
 ovpn-auto/
 *.ovpn
-/root/warp/
 warp/
 profile.json
 wireproxy.conf

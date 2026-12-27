@@ -55,9 +55,9 @@ services:
       - ulcode-data:/data
       # Required so the app can manage sibling WARP/VPN containers and read their configs.
       - /var/run/docker.sock:/var/run/docker.sock
-      - ${ULCODE_WARP_HOST_DIR:-/root/warp}:/root/warp:ro
-      - ${ULCODE_OVPN_HOST_DIR:-/root/ovpn-jp}:/root/ovpn-jp:ro
-      - ${ULCODE_OVPN_AUTO_HOST_DIR:-/root/ulcode/ovpn-auto}:/root/ulcode/ovpn-auto
+      - ${ULCODE_WARP_HOST_DIR:-./warp}:/app/warp:ro
+      - ${ULCODE_OVPN_HOST_DIR:-./ovpn}:/app/ovpn:ro
+      - ${ULCODE_OVPN_AUTO_HOST_DIR:-./ovpn-auto}:/app/ovpn-auto
     networks:
       - ulcode-net
 

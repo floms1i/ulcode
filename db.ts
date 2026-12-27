@@ -7,6 +7,7 @@
 import { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
+import { projectPath } from "./paths.ts"
 
 export interface ProxyRow {
   id: number
@@ -67,7 +68,7 @@ export interface RotationRow {
   last_error: string | null
 }
 
-const DB_PATH = process.env["ULCODE_DB"] ?? "./ulcode.sqlite"
+const DB_PATH = projectPath("ULCODE_DB", "ulcode.sqlite")
 
 // Lightweight at-rest obfuscation for stored API secrets (XOR + base64). Not cryptography —
 // it keeps the raw key out of casual file inspection while staying trivially reversible for use.

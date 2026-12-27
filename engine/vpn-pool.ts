@@ -3,7 +3,7 @@
  *
  * Public proxy lists are burned: the gateway 429s them even on the first request. The
  * reliable clean exits are real VPN tunnels. We already have a pool of verified VPN Gate
- * Japan `.ovpn` configs on the host (`/root/ovpn-jp/alive`); each one runs inside its own
+ * Japan `.ovpn` configs in the project-local `ovpn/` directory; each one runs inside its own
  * gluetun container attached to the same Docker network as the egress worker, so the
  * worker can use `http://<container>:28888` as an HTTP proxy.
  *
@@ -27,10 +27,11 @@ import { GATEWAY_CHAT } from "./models.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
 import { AUTO_OVPN_DIR, replenishOvpnConfigs } from "./vpn-gate.ts"
 import { egressAuthHeaders } from "./egress-client.ts"
+import { projectPath } from "../paths.ts"
 import type { Database } from "bun:sqlite"
 
-/** Directory holding verified `.ovpn` configs (VPN Gate JP, from /root/ovpn-jp). */
-const OVPN_DIR = process.env["ULCODE_OVPN_DIR"] ?? "/root/ovpn-jp/alive"
+/** Directory holding verified `.ovpn` configs (project-local `ovpn/` by default). */
+const OVPN_DIR = projectPath("ULCODE_OVPN_DIR", "ovpn")
 /** Docker network shared with the egress worker — container names resolve over DNS. */
 const DOCKER_NETWORK = process.env["ULCODE_DOCKER_NETWORK"] ?? "ulcode_ulcode-net"
 const GLUETUN_IMAGE = process.env["ULCODE_GLUETUN_IMAGE"] ?? "qmcgaw/gluetun:latest"
@@ -199,10 +200,9 @@ async function startSlotWithConfig(slot: number, config: string): Promise<VpnSlo
     return state
   }
   docker(["rm", "-f", container], 20_000)
-  const run = docker(
+  const create = docker(
     [
-      "run",
-      "-d",
+      "create",
       "--name",
       container,
       "--network",
@@ -211,8 +211,6 @@ async function startSlotWithConfig(slot: number, config: string): Promise<VpnSlo
       "NET_ADMIN",
       "--device",
       "/dev/net/tun",
-      "-v",
-      `${config}:/gluetun/custom.conf:ro`,
       "-e",
       "VPN_SERVICE_PROVIDER=custom",
       "-e",
@@ -241,9 +239,25 @@ async function startSlotWithConfig(slot: number, config: string): Promise<VpnSlo
     ],
     30_000,
   )
+  if (!create.ok) {
+    state.status = "error"
+    state.message = create.err.slice(0, 240) || "docker create failed"
+    return state
+  }
+  // Copy the config into the container instead of bind-mounting an app-local path: the app
+  // may itself run in Docker, where its filesystem paths differ from the host's.
+  const cp = docker(["cp", config, `${container}:/gluetun/custom.conf`], 30_000)
+  if (!cp.ok) {
+    state.status = "error"
+    state.message = cp.err.slice(0, 240) || "docker cp failed: /gluetun/custom.conf"
+    docker(["rm", "-f", container], 20_000)
+    return state
+  }
+  const run = docker(["start", container], 30_000)
   if (!run.ok) {
     state.status = "error"
-    state.message = run.err.slice(0, 240) || "docker run failed"
+    state.message = run.err.slice(0, 240) || "docker start failed"
+    docker(["rm", "-f", container], 20_000)
     return state
   }
 

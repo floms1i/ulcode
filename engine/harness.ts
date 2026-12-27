@@ -103,8 +103,8 @@ Today's date: Sun Dec 27 2026
 
 Here is some useful information about the environment you are running in:
 <env>
-  Working directory: /root
-  Workspace root folder: /root
+  Working directory: /workspace
+  Workspace root folder: /workspace
   Is directory a git repo: no
   Platform: linux
 </env>

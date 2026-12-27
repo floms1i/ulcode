@@ -34,6 +34,7 @@ host fetch so development still works.
 ```
 ulcode/
   server.ts              # Hono app + Bun.serve on :20789, serves web/dist
+  paths.ts               # project-local runtime path resolution (env-overridable)
   db.ts                  # SQLite schema + queries (proxies, apikeys, models, rotation_state)
   engine/
     egress-client.ts     # the single door: Docker worker primary, host fallback
@@ -78,12 +79,21 @@ docker compose up --build
 # egress worker:   internal Docker network only (no host port published)
 ```
 
-The app container mounts the Docker socket and the host WARP/VPN config paths so it can
-manage sibling `ulcode-warp-*`/`ulcode-vpn-*` containers. Ensure `/root/ulcode/ovpn-auto`
-exists and is writable by the app user (uid 1000 in the image); use `DOCKER_GID`,
-`ULCODE_WARP_HOST_DIR`, `ULCODE_OVPN_HOST_DIR` and `ULCODE_OVPN_AUTO_HOST_DIR` to override
-the defaults. Set `ULCODE_WARP_POOL=0` and/or `ULCODE_VPN_POOL=0` to run without those
-pools.
+All runtime config paths are project-local (relative to the repository root), never tied to a
+machine-specific home directory. The app container mounts the Docker socket and these host
+directories at `/app/warp`, `/app/ovpn`, and `/app/ovpn-auto` so it can manage sibling
+`ulcode-warp-*`/`ulcode-vpn-*` containers. Before the first boot, create them and ensure
+`ovpn-auto/` is writable by the app user (uid 1000 in the image):
+
+```bash
+mkdir -p warp ovpn ovpn-auto
+# Optional: if your host user is not uid 1000
+# chown -R 1000:1000 ovpn-auto
+```
+
+Use `DOCKER_GID`, `ULCODE_WARP_HOST_DIR`, `ULCODE_OVPN_HOST_DIR`, and
+`ULCODE_OVPN_AUTO_HOST_DIR` to override the host directories. Set `ULCODE_WARP_POOL=0`
+and/or `ULCODE_VPN_POOL=0` to run without those pools.
 
 ### Without Docker (host fallback)
 
@@ -232,8 +242,8 @@ is shared across all sessions and already burned, so the probe requires an IPv6 
 
 Public proxies are burned at the gateway (all 429 even on the first request), so the exits
 that actually get a fresh free bucket are WARP (primary) and real VPN tunnels (secondary).
-`engine/vpn-pool.ts` runs each verified `.ovpn` config (VPN Gate JP, default
-`/root/ovpn-jp/alive`, auto-replenished from VPN Gate) inside its own `gluetun` container
+`engine/vpn-pool.ts` runs each verified `.ovpn` config (VPN Gate JP, default `./ovpn`,
+auto-replenished from VPN Gate into `./ovpn-auto`) inside its own `gluetun` container
 attached to the same Docker network as the egress worker (`ulcode_ulcode-net`), so the
 worker can use `http://ulcode-vpn-N:28888` as its HTTP proxy. A tunnel is only registered in
 the pool after a disposable-session chat probe returns 200; a 429 burns the real exit IP. On
@@ -290,20 +300,23 @@ bears; when every key is depleted it falls back to anonymous (IP-only) bypass.
 | `PORT` | `20789` | app/dashboard port |
 | `ULCODE_EGRESS_URL` | `http://localhost:28090` | egress worker URL |
 | `ULCODE_EGRESS_TOKEN` | unset (loopback-only worker) | shared bearer secret for the egress worker's `/fetch` and `/ip` |
-| `ULCODE_DB` | `./ulcode.sqlite` | SQLite path |
+| `ULCODE_DB` | `./ulcode.sqlite` (project root) | SQLite path |
 | `ULCODE_UPSTREAM` | OpenCode gateway | OpenAI-compatible base URL for `/v1` inference |
 | `ULCODE_GATEWAY_MODELS` | OpenCode gateway | live model catalogue URL |
 | `ULCODE_PROBE_URL` | OpenCode gateway | exit-liveness probe URL |
 | `ULCODE_AUTOPILOT` | `1` | set `0` to disable the background loop |
 | `ULCODE_WARP_POOL` | `1` | set `0` to disable the Cloudflare WARP pool |
 | `ULCODE_WARP_SLOTS` | `4` (pool boots `2`) | max WARP tunnel slots |
-| `ULCODE_WIREPROXY_BIN` | `/root/warp/wireproxy` | wireproxy binary mounted into WARP containers |
-| `ULCODE_WIREPROXY_CONF` | `/root/warp/wireproxy.conf` | WireGuard registration config |
+| `ULCODE_WIREPROXY_BIN` | `./warp/wireproxy` (project root) | wireproxy binary copied into WARP containers |
+| `ULCODE_WIREPROXY_CONF` | `./warp/wireproxy.conf` (project root) | WireGuard registration config |
+| `ULCODE_WARP_HOST_DIR` | `./warp` | host directory mounted at `/app/warp` by Compose |
 | `ULCODE_WARP_IP_CHECK` | `https://api64.ipify.org` | IPv6-preferring exit IP check |
 | `ULCODE_VPN_POOL` | `1` | set `0` to disable the gluetun VPN tunnel pool |
 | `ULCODE_VPN_SLOTS` | `4` (pool boots `2`) | max VPN tunnel slots |
-| `ULCODE_OVPN_DIR` | `/root/ovpn-jp/alive` | verified `.ovpn` config directory |
-| `ULCODE_OVPN_AUTO_DIR` | `/root/ulcode/ovpn-auto` | auto-replenished VPN Gate configs |
+| `ULCODE_OVPN_DIR` | `./ovpn` (project root) | verified `.ovpn` config directory |
+| `ULCODE_OVPN_AUTO_DIR` | `./ovpn-auto` (project root) | auto-replenished VPN Gate configs |
+| `ULCODE_OVPN_HOST_DIR` | `./ovpn` | host directory mounted at `/app/ovpn` by Compose |
+| `ULCODE_OVPN_AUTO_HOST_DIR` | `./ovpn-auto` | host directory mounted at `/app/ovpn-auto` by Compose |
 | `ULCODE_VPNGATE_COUNTRIES` | `JP,KR,TH,VN,ID,SG,TW,US` | preferred VPN Gate countries (in order) |
 | `ULCODE_DOCKER_NETWORK` | `ulcode_ulcode-net` | Docker network shared with the egress worker |
 | `EGRESS_PORT` |  `28090` | worker port (inside Docker) |

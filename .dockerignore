@@ -10,3 +10,9 @@ web/dist
 .env
 .env.*
 *.log
+warp
+ovpn
+ovpn-auto
+*.ovpn
+wireproxy.conf
+profile.json

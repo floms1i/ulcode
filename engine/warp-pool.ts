@@ -24,13 +24,14 @@ import { applyExit, exitIdentity } from "./rotator.ts"
 import { GATEWAY_CHAT } from "./models.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
 import { egressAuthHeaders } from "./egress-client.ts"
+import { projectPath } from "../paths.ts"
 import type { Database } from "bun:sqlite"
 
 /** Docker network shared with the egress worker — container names resolve over DNS. */
 const DOCKER_NETWORK = process.env["ULCODE_DOCKER_NETWORK"] ?? "ulcode_ulcode-net"
 const WARP_IMAGE = process.env["ULCODE_WARP_IMAGE"] ?? "alpine:latest"
-const WIREPROXY_BIN = process.env["ULCODE_WIREPROXY_BIN"] ?? "/root/warp/wireproxy"
-const WIREPROXY_CONF = process.env["ULCODE_WIREPROXY_CONF"] ?? "/root/warp/wireproxy.conf"
+const WIREPROXY_BIN = projectPath("ULCODE_WIREPROXY_BIN", "warp/wireproxy")
+const WIREPROXY_CONF = projectPath("ULCODE_WIREPROXY_CONF", "warp/wireproxy.conf")
 /** Internal wireproxy HTTP proxy port (same inside every container). */
 const WARP_PORT = Number(process.env["ULCODE_WARP_PORT"] ?? 24001)
 /** Container name prefix; the suffix is the slot number (ulcode-warp-1 …). */
@@ -122,18 +123,13 @@ async function startWarpSlot(slot: number): Promise<WarpSlot> {
     return state
   }
   docker(["rm", "-f", container], 20_000)
-  const run = docker(
+  const create = docker(
     [
-      "run",
-      "-d",
+      "create",
       "--name",
       container,
       "--network",
       DOCKER_NETWORK,
-      "-v",
-      `${WIREPROXY_BIN}:/wireproxy:ro`,
-      "-v",
-      `${WIREPROXY_CONF}:/wireproxy.conf:ro`,
       "--entrypoint",
       "/wireproxy",
       WARP_IMAGE,
@@ -142,9 +138,30 @@ async function startWarpSlot(slot: number): Promise<WarpSlot> {
     ],
     30_000,
   )
+  if (!create.ok) {
+    state.status = "error"
+    state.message = create.err.slice(0, 240) || "docker create failed"
+    return state
+  }
+  // Copy the binary and config into the container instead of bind-mounting host paths: the
+  // app may itself run in Docker, where project-local paths differ from host paths.
+  for (const [src, dest] of [
+    [WIREPROXY_BIN, "/wireproxy"],
+    [WIREPROXY_CONF, "/wireproxy.conf"],
+  ] as const) {
+    const cp = docker(["cp", src, `${container}:${dest}`], 30_000)
+    if (!cp.ok) {
+      state.status = "error"
+      state.message = cp.err.slice(0, 240) || `docker cp failed: ${dest}`
+      docker(["rm", "-f", container], 20_000)
+      return state
+    }
+  }
+  const run = docker(["start", container], 30_000)
   if (!run.ok) {
     state.status = "error"
-    state.message = run.err.slice(0, 240) || "docker run failed"
+    state.message = run.err.slice(0, 240) || "docker start failed"
+    docker(["rm", "-f", container], 20_000)
     return state
   }
 
