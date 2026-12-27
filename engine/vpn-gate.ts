@@ -1,0 +1,219 @@
+/**
+ * ulcode/engine/vpn-gate.ts — replenish the residential `.ovpn` config pool from VPN Gate.
+ *
+ * The gateway's free-tier bucket is per exit IP (~39 requests, then 429 with a ~1h
+ * retry-after). A fixed pool of configs therefore runs dry after a few hours. VPN Gate
+ * publishes a live list of public SoftEther OpenVPN servers (all use `vpn`/`vpn`), each
+ * with its own residential exit IP. This module pulls that list through the egress worker,
+ * decodes the embedded `.ovpn` configs, and writes new ones into an auto-managed directory
+ * that `listOvpnConfigs()` also scans.
+ *
+ * The configs are never trusted blindly: `vpn-pool.ts` starts each in a gluetun container,
+ * reads the observed exit IP, chat-probes it, and only then registers it in the pool.
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { basename, join } from "node:path"
+import { egress } from "./egress-client.ts"
+import type { Database } from "bun:sqlite"
+
+/** VPN Gate's plain-text server list (CSV with base64-encoded OpenVPN configs). */
+const VPN_GATE_URL = process.env["ULCODE_VPNGATE_URL"] ?? "https://www.vpngate.net/api/iphone/"
+/** Where auto-replenished configs are written. */
+export const AUTO_OVPN_DIR = process.env["ULCODE_OVPN_AUTO_DIR"] ?? "/root/ulcode/ovpn-auto"
+/** Max configs written per replenish call. */
+const DEFAULT_MAX_NEW = Number(process.env["ULCODE_VPNGATE_MAX"] ?? 40)
+/** Countries to prefer (in order); empty means any country. */
+const PREFERRED_COUNTRIES = (process.env["ULCODE_VPNGATE_COUNTRIES"] ?? "JP,KR,TH,VN,ID,SG,TW,US").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean)
+
+export interface VpnGateServer {
+  hostname: string
+  ip: string
+  country: string
+  countryCode: string
+  pingMs: number
+  score: number
+  proto: string
+  remoteHost: string
+  remotePort: number
+  /** The decoded `.ovpn` config text. */
+  config: string
+}
+
+/** Parse one CSV line (handles quoted fields with embedded commas). */
+function parseCsvLine(line: string): string[] {
+  const out: string[] = []
+  let cur = ""
+  let inQuotes = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          cur += '"'
+          i++
+        } else inQuotes = false
+      } else cur += ch
+    } else if (ch === '"') inQuotes = true
+    else if (ch === ",") {
+      out.push(cur)
+      cur = ""
+    } else cur += ch
+  }
+  out.push(cur)
+  return out
+}
+
+/** Parse the VPN Gate CSV body into server entries (skips the `*` footer lines). */
+export function parseVpnGateCsv(text: string): VpnGateServer[] {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0 && !l.startsWith("*"))
+  if (lines.length < 2) return []
+  const header = parseCsvLine(lines[0].replace(/^#/, ""))
+  const col = (name: string) => header.findIndex((h) => h.trim() === name)
+  const iHost = col("HostName")
+  const iIp = col("IP")
+  const iPing = col("Ping")
+  const iScore = col("Score")
+  const iCC = col("CountryShort")
+  const iCL = col("CountryLong")
+  const iB64 = col("OpenVPN_ConfigData_Base64")
+  if (iHost < 0 || iIp < 0 || iB64 < 0) return []
+
+  const out: VpnGateServer[] = []
+  for (const line of lines.slice(1)) {
+    const f = parseCsvLine(line)
+    const b64 = (f[iB64] ?? "").trim()
+    if (!b64) continue
+    let config: string
+    try {
+      config = Buffer.from(b64, "base64").toString("utf8")
+    } catch {
+      continue
+    }
+    if (!/remote\s+\S+\s+\d+/.test(config)) continue
+    const remote = /^\s*remote\s+(\S+)\s+(\d+)/m.exec(config)
+    const proto = /^\s*proto\s+(\S+)/m.exec(config)
+    out.push({
+      hostname: (f[iHost] ?? "").trim(),
+      ip: (f[iIp] ?? "").trim(),
+      country: (f[iCL] ?? "").trim(),
+      countryCode: (f[iCC] ?? "").trim().toUpperCase(),
+      pingMs: Number(f[iPing] ?? 0) || 0,
+      score: Number(f[iScore] ?? 0) || 0,
+      proto: proto?.[1] ?? "udp",
+      remoteHost: remote?.[1] ?? "",
+      remotePort: remote?.[2] ? Number(remote[2]) : 0,
+      config,
+    })
+  }
+  return out
+}
+
+/** Remote endpoints (`host:port`) already covered by any `.ovpn` config in the given dirs. */
+function existingRemotes(dirs: string[]): Set<string> {
+  const out = new Set<string>()
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".ovpn")) continue
+      try {
+        const txt = readFileSync(join(dir, f), "utf8")
+        const m = /^\s*remote\s+(\S+)\s+(\d+)/m.exec(txt)
+        if (m) out.add(`${m[1]}:${m[2]}`)
+      } catch {
+        // unreadable config — ignore
+      }
+    }
+  }
+  return out
+}
+
+/** Stable file name for a VPN Gate server, carrying its remote endpoint. */
+function fileNameFor(s: VpnGateServer): string {
+  const host = s.hostname.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 40)
+  return `vg_${s.countryCode || "XX"}_${host}_${s.remoteHost}_${s.remotePort}_${s.proto}.ovpn`.replace(/\s+/g, "_")
+}
+
+/**
+ * VPN Gate's own `public-vpn-*` relays all egress from a small shared 219.100.37.0/24 pool
+ * (thousands of users per IP), so the gateway's per-IP free bucket is always drained on
+ * them. The `vpnNNNN` entries are real residential connections — prefer those.
+ */
+function isSharedRelay(s: VpnGateServer): boolean {
+  return /^public-vpn-/i.test(s.hostname) || /^219\.100\.37\./.test(s.remoteHost)
+}
+
+export interface ReplenishOutcome {
+  fetched: number
+  written: number
+  skipped: number
+  error: string | null
+}
+
+/**
+ * Pull the live VPN Gate server list through the egress worker and write `.ovpn` configs
+ * for servers not already in the pool. Preferred countries come first, then the rest,
+ * ordered by ping/score so the fastest fresh exits are added first.
+ */
+export async function replenishOvpnConfigs(
+  _db: Database,
+  opts: { maxNew?: number; userDir?: string } = {},
+): Promise<ReplenishOutcome> {
+  const maxNew = opts.maxNew ?? DEFAULT_MAX_NEW
+  try {
+    const res = await egress({ url: VPN_GATE_URL, timeoutMs: 25_000 })
+    if (!res.ok) return { fetched: 0, written: 0, skipped: 0, error: `HTTP ${res.status} from VPN Gate` }
+    const servers = parseVpnGateCsv(res.body)
+    if (servers.length === 0) return { fetched: 0, written: 0, skipped: 0, error: "no VPN Gate servers parsed" }
+
+    mkdirSync(AUTO_OVPN_DIR, { recursive: true })
+    const known = existingRemotes([AUTO_OVPN_DIR, ...(opts.userDir ? [opts.userDir] : [])])
+    const rank = (s: VpnGateServer) => {
+      const idx = PREFERRED_COUNTRIES.indexOf(s.countryCode)
+      return idx >= 0 ? idx : PREFERRED_COUNTRIES.length
+    }
+    // Residential servers first, then preferred countries, then lowest ping / highest score.
+    const sorted = [...servers].sort(
+      (a, b) =>
+        Number(isSharedRelay(a)) - Number(isSharedRelay(b)) ||
+        rank(a) - rank(b) ||
+        a.pingMs - b.pingMs ||
+        b.score - a.score,
+    )
+
+    let written = 0
+    let skipped = 0
+    for (const s of sorted) {
+      if (written >= maxNew) break
+      const remoteKey = `${s.remoteHost}:${s.remotePort}`
+      if (known.has(remoteKey)) {
+        skipped++
+        continue
+      }
+      // Make sure the config authenticates with the VPN Gate shared credential. Gluetun
+      // injects OPENVPN_USER/OPENVPN_PASSWORD, but an explicit `auth-user-pass` line makes
+      // the intent unambiguous for any OpenVPN client.
+      let cfg = s.config
+      if (!/^\s*auth-user-pass\s*$/m.test(cfg)) {
+        cfg += "\nauth-user-pass\n"
+      }
+      const file = join(AUTO_OVPN_DIR, fileNameFor(s))
+      writeFileSync(file, cfg, "utf8")
+      known.add(remoteKey)
+      written++
+    }
+    return { fetched: servers.length, written, skipped, error: null }
+  } catch (err) {
+    return { fetched: 0, written: 0, skipped: 0, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/** Count the auto-replenished configs currently on disk. */
+export function autoConfigCount(): number {
+  if (!existsSync(AUTO_OVPN_DIR)) return 0
+  return readdirSync(AUTO_OVPN_DIR).filter((f) => f.endsWith(".ovpn")).length
+}
+
+/** Basename helper re-exported for callers that log config names. */
+export function configName(path: string): string {
+  return basename(path)
+}

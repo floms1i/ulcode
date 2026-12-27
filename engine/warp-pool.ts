@@ -1,0 +1,499 @@
+/**
+ * ulcode/engine/warp-pool.ts — unlimited fresh exit IPv6s from Cloudflare WARP.
+ *
+ * Discovery (2026-12): the gateway's free-tier bucket is keyed to the **exit IP**, and the
+ * gateway accepts IPv6. Cloudflare WARP assigns a **different egress IPv6 to every WireGuard
+ * session** — restart the tunnel and the exit IPv6 changes, even with the same registration
+ * and the same wireproxy config. Roughly 40% of sessions land on a fresh (non-drained) IPv6;
+ * each fresh one answers the full ~40 chat requests before 429 FreeUsageLimitError.
+ *
+ * That makes WARP an effectively unbounded fresh-exit source: on 429, reconnect the tunnel
+ * to roll a new IPv6; on a burned IPv6, reconnect again. No VPN Gate config pool to exhaust
+ * and no container-per-config cost — a single wireproxy container serves a slot, and each
+ * slot gets its own WireGuard session (so its own egress IPv6) even sharing one registration.
+ *
+ * Wireproxy (userspace WireGuard, no /dev/net/tun) runs in an alpine container on the same
+ * Docker network as the egress worker, exposed as an HTTP proxy on :24001. Each slot is
+ * registered in `proxies` with `source = 'warp'`, `ip = <container name>`, `port = 24001`.
+ */
+import { spawnSync } from "node:child_process"
+import { existsSync } from "node:fs"
+import { burnExitIp, isExitIpBurned, listProxies, markProxy, upsertProxy, type ProxyRow } from "../db.ts"
+import { applyExit, exitIdentity } from "./rotator.ts"
+import { GATEWAY_CHAT } from "./models.ts"
+import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
+import type { Database } from "bun:sqlite"
+
+/** Docker network shared with the egress worker — container names resolve over DNS. */
+const DOCKER_NETWORK = process.env["ULCODE_DOCKER_NETWORK"] ?? "ulcode_ulcode-net"
+const WARP_IMAGE = process.env["ULCODE_WARP_IMAGE"] ?? "alpine:latest"
+const WIREPROXY_BIN = process.env["ULCODE_WIREPROXY_BIN"] ?? "/root/warp/wireproxy"
+const WIREPROXY_CONF = process.env["ULCODE_WIREPROXY_CONF"] ?? "/root/warp/wireproxy.conf"
+/** Internal wireproxy HTTP proxy port (same inside every container). */
+const WARP_PORT = Number(process.env["ULCODE_WARP_PORT"] ?? 24001)
+/** Container name prefix; the suffix is the slot number (ulcode-warp-1 …). */
+const NAME_PREFIX = "ulcode-warp-"
+/** How many WARP tunnels may run at once. */
+export const MAX_WARP_SLOTS = Number(process.env["ULCODE_WARP_SLOTS"] ?? 4)
+/** Public egress check URL used to read the exit IP once the tunnel is up. For WARP this
+ * must prefer IPv6 (`api64.ipify.org`): the gateway sees WARP's unique per-session IPv6,
+ * while WARP's IPv4 is shared across sessions and therefore already burned. */
+const IP_CHECK_URL = process.env["ULCODE_WARP_IP_CHECK"] ?? "https://api64.ipify.org"
+const CONNECT_TIMEOUT_MS = 25_000
+
+export interface WarpSlot {
+  slot: number
+  container: string
+  /** Exit IP observed through the tunnel once it came up, if known. */
+  exitIp: string | null
+  status: "running" | "stopped" | "starting" | "error"
+  message: string | null
+}
+
+function log(msg: string): void {
+  console.log(`[ulcode] warp: ${msg}`)
+}
+
+function docker(args: string[], timeoutMs = 30_000): { ok: boolean; out: string; err: string } {
+  const r = spawnSync("docker", args, { encoding: "utf8", timeout: timeoutMs })
+  return { ok: r.status === 0, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() }
+}
+
+/** Container name for a WARP slot number. */
+export function warpSlotName(slot: number): string {
+  return `${NAME_PREFIX}${slot}`
+}
+
+/** True when a container exists and is running. */
+function containerRunning(name: string): boolean {
+  const r = docker(["inspect", "-f", "{{.State.Running}}", name], 10_000)
+  return r.ok && r.out === "true"
+}
+
+/**
+ * Read the exit IPv6 through a running WARP container's HTTP proxy, via the egress worker.
+ * Uses the IPv6-preferring check URL: the gateway's free bucket for WARP is keyed to the
+ * per-session IPv6, not the shared WARP IPv4.
+ */
+export async function probeWarpExitIp(container: string): Promise<string | null> {
+  const egressUrl = process.env["ULCODE_EGRESS_URL"] ?? "http://localhost:28090"
+  try {
+    const res = await fetch(`${egressUrl}/fetch`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        url: IP_CHECK_URL,
+        method: "GET",
+        proxy: `http://${container}:${WARP_PORT}`,
+        timeoutMs: 8_000,
+        raw: true,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!res.ok) return null
+    const text = (await res.text()).trim()
+    // Require an IPv6 address (contains a colon): a bare IPv4 here would be WARP's shared
+    // address, which the gateway has already burned for everyone.
+    return /^[0-9a-fA-F:]{4,45}$/.test(text) && text.includes(":") ? text : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Start (or restart) a wireproxy container in `slot`, wait for the tunnel to answer, and
+ * return the observed exit IP. Each start is a fresh WireGuard session, which WARP maps to a
+ * new egress IPv6. Does NOT register the slot in the pool: the caller chat-probes the route
+ * first and registers only verified exits.
+ */
+async function startWarpSlot(slot: number): Promise<WarpSlot> {
+  const container = warpSlotName(slot)
+  const state: WarpSlot = { slot, container, exitIp: null, status: "starting", message: null }
+  if (!existsSync(WIREPROXY_BIN)) {
+    state.status = "error"
+    state.message = `wireproxy binary not found: ${WIREPROXY_BIN}`
+    return state
+  }
+  if (!existsSync(WIREPROXY_CONF)) {
+    state.status = "error"
+    state.message = `wireproxy config not found: ${WIREPROXY_CONF}`
+    return state
+  }
+  docker(["rm", "-f", container], 20_000)
+  const run = docker(
+    [
+      "run",
+      "-d",
+      "--name",
+      container,
+      "--network",
+      DOCKER_NETWORK,
+      "-v",
+      `${WIREPROXY_BIN}:/wireproxy:ro`,
+      "-v",
+      `${WIREPROXY_CONF}:/wireproxy.conf:ro`,
+      "--entrypoint",
+      "/wireproxy",
+      WARP_IMAGE,
+      "-c",
+      "/wireproxy.conf",
+    ],
+    30_000,
+  )
+  if (!run.ok) {
+    state.status = "error"
+    state.message = run.err.slice(0, 240) || "docker run failed"
+    return state
+  }
+
+  const deadline = Date.now() + CONNECT_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1_000))
+    if (!containerRunning(container)) {
+      const logs = docker(["logs", "--tail", "8", container], 10_000)
+      state.status = "error"
+      state.message = `container exited: ${(logs.err || logs.out).slice(0, 240)}`
+      docker(["rm", "-f", container], 20_000)
+      return state
+    }
+    const ip = await probeWarpExitIp(container)
+    if (ip) {
+      state.exitIp = ip
+      state.status = "running"
+      state.message = `exit ${ip}`
+      log(`slot ${slot} tunnel up, exit ${ip}`)
+      return state
+    }
+  }
+  state.status = "error"
+  state.message = "timeout waiting for WARP tunnel"
+  docker(["rm", "-f", container], 20_000)
+  return state
+}
+
+/**
+ * Chat-probe a WARP container's exit with the CLI fingerprint. A fresh IPv6 answers 200; a
+ * drained one answers 429 FreeUsageLimitError. A WARP tunnel is not trusted until the gateway
+ * answers it.
+ */
+export async function probeWarpChat(container: string): Promise<{ status: number; retryAfter: number | null }> {
+  const egressUrl = process.env["ULCODE_EGRESS_URL"] ?? "http://localhost:28090"
+  const body = JSON.stringify(
+    dressRequestBody({
+      model: "big-pickle",
+      messages: [{ role: "user", content: "Reply with exactly one word: pong" }],
+      max_tokens: 8,
+    }),
+  )
+  const headers = harnessHeaders(mintSessionId(), { "Content-Type": "application/json", Authorization: "Bearer public" })
+  try {
+    const res = await fetch(`${egressUrl}/fetch`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        url: GATEWAY_CHAT,
+        method: "POST",
+        proxy: `http://${container}:${WARP_PORT}`,
+        headers,
+        body,
+        timeoutMs: 25_000,
+        raw: true,
+      }),
+      signal: AbortSignal.timeout(35_000),
+    })
+    const ra = Number(res.headers.get("retry-after"))
+    await res.body?.cancel().catch(() => {})
+    return { status: res.status, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null }
+  } catch {
+    return { status: 0, retryAfter: null }
+  }
+}
+
+/**
+ * Register (or refresh) a running WARP tunnel in the proxies table so the rotator can pick
+ * it. A freshly started tunnel has a new egress IPv6, so any quota stamp is cleared.
+ */
+export function registerWarpSlot(db: Database, slot: number, exitIp: string | null): ProxyRow | null {
+  const container = warpSlotName(slot)
+  const id = upsertProxy(db, {
+    ip: container,
+    port: WARP_PORT,
+    source: "warp",
+    protocol: "wireproxy",
+  })
+  markProxy(db, id, true, 40)
+  db.query("UPDATE proxies SET quota_until = NULL WHERE id = ?").run(id)
+  db.query(
+    `INSERT INTO warp_slots (slot, exit_ip, updated_at) VALUES (?, ?, datetime('now'))
+     ON CONFLICT(slot) DO UPDATE SET exit_ip = excluded.exit_ip, updated_at = datetime('now')`,
+  ).run(slot, exitIp)
+  return (db.query("SELECT * FROM proxies WHERE id = ?").get(id) as ProxyRow | null) ?? null
+}
+
+/** Read the exit IP recorded for a WARP slot. */
+function readWarpSlotRow(db: Database, slot: number): { exit_ip: string | null } | null {
+  return (db.query("SELECT exit_ip FROM warp_slots WHERE slot = ?").get(slot) as { exit_ip: string | null } | null) ?? null
+}
+
+/** Exit IPv6s currently inside their quota window (so a new session must avoid them). */
+function quotaExhaustedIps(db: Database): Set<string> {
+  const now = Date.now()
+  const out = new Set<string>()
+  const rows = db
+    .query(
+      `SELECT w.exit_ip AS exit_ip FROM warp_slots w
+       JOIN proxies p ON p.ip = ('ulcode-warp-' || w.slot) AND p.port = ?
+       WHERE w.exit_ip IS NOT NULL AND p.quota_until IS NOT NULL AND p.quota_until > ?`,
+    )
+    .all(WARP_PORT, now) as { exit_ip: string }[]
+  for (const r of rows) out.add(r.exit_ip)
+  const burned = db.query("SELECT ip FROM burned_ips WHERE until > ?").all(now) as { ip: string }[]
+  for (const b of burned) out.add(b.ip)
+  return out
+}
+
+/**
+ * Roll `slot` to a fresh WARP egress IPv6: restart the container (new WireGuard session),
+ * chat-probe the new IPv6, and only register it when the gateway answers 200. A drained IPv6
+ * is burned and the tunnel reconnected again, up to `maxTries` sessions.
+ */
+async function rollWarpSlotUnlocked(
+  db: Database,
+  slot: number,
+  opts: { avoidExitIp?: string; maxTries?: number } = {},
+): Promise<WarpSlot> {
+  const container = warpSlotName(slot)
+  // Another request already rolled this slot to a different fresh IPv6 while we waited for
+  // the lock — reuse that tunnel instead of restarting it again.
+  if (opts.avoidExitIp) {
+    const row = readWarpSlotRow(db, slot)
+    if (row?.exit_ip && row.exit_ip !== opts.avoidExitIp && containerRunning(container)) {
+      return {
+        slot,
+        container,
+        exitIp: row.exit_ip,
+        status: "running",
+        message: `exit ${row.exit_ip}`,
+      }
+    }
+  }
+
+  const exhausted = quotaExhaustedIps(db)
+  const maxTries = Math.max(1, opts.maxTries ?? 8)
+  let last: WarpSlot = { slot, container, exitIp: null, status: "error", message: "no usable WARP session" }
+
+  for (let attempt = 1; attempt <= maxTries; attempt++) {
+    const s = await startWarpSlot(slot)
+    if (s.status !== "running" || !s.exitIp) {
+      last = s
+      log(`slot ${slot}: WARP session ${attempt} did not connect (${s.message ?? "?"})`)
+      continue
+    }
+    // Same IPv6 as before, or a known-drained one: reconnect to roll a new address.
+    if (s.exitIp === opts.avoidExitIp || exhausted.has(s.exitIp) || isExitIpBurned(db, s.exitIp)) {
+      log(`slot ${slot}: exit ${s.exitIp} already drained — reconnecting for a new IPv6`)
+      last = { ...s, status: "error", message: `exit ${s.exitIp} is quota-exhausted` }
+      docker(["rm", "-f", container], 20_000)
+      continue
+    }
+    const probe = await probeWarpChat(container)
+    if (probe.status === 200) {
+      registerWarpSlot(db, slot, s.exitIp)
+      log(`slot ${slot}: exit ${s.exitIp} verified (chat probe 200)`)
+      return { ...s, status: "running", message: `exit ${s.exitIp} (chat probe 200)` }
+    }
+    if (probe.status === 429) {
+      burnExitIp(db, s.exitIp, probe.retryAfter)
+      log(`slot ${slot}: exit ${s.exitIp} refused 429 — burned ${probe.retryAfter ?? 3600}s, rolling again`)
+      last = { ...s, status: "error", message: `exit ${s.exitIp} refused (429)` }
+    } else {
+      log(`slot ${slot}: exit ${s.exitIp} chat probe failed (HTTP ${probe.status})`)
+      last = { ...s, status: "error", message: `chat probe failed (HTTP ${probe.status})` }
+    }
+    docker(["rm", "-f", container], 20_000)
+    db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(container, WARP_PORT)
+  }
+  return last
+}
+
+// ---- per-slot async locks ----
+const slotLocks = new Map<number, Promise<unknown>>()
+
+function withWarpSlotLock<T>(slot: number, fn: () => Promise<T>): Promise<T> {
+  const prev = slotLocks.get(slot) ?? Promise.resolve()
+  const next = prev.then(fn, fn)
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  )
+  slotLocks.set(slot, tail)
+  void tail.then(() => {
+    if (slotLocks.get(slot) === tail) slotLocks.delete(slot)
+  })
+  return next
+}
+
+/** Roll `slot` to a fresh WARP IPv6 under the slot lock. */
+export async function rollWarpSlot(
+  db: Database,
+  slot: number,
+  opts: { avoidExitIp?: string; maxTries?: number } = {},
+): Promise<WarpSlot> {
+  return withWarpSlotLock(slot, () => rollWarpSlotUnlocked(db, slot, opts))
+}
+
+/** Stop and remove a WARP slot's container, and drop it from the alive pool. */
+export function stopWarpSlot(db: Database, slot: number): void {
+  const container = warpSlotName(slot)
+  docker(["rm", "-f", container], 20_000)
+  db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(container, WARP_PORT)
+}
+
+/** Stop every WARP container managed by ulcode. */
+export function stopAllWarp(db: Database): void {
+  for (let i = 1; i <= MAX_WARP_SLOTS; i++) stopWarpSlot(db, i)
+  db.query("UPDATE proxies SET alive = 0 WHERE source = 'warp'").run()
+}
+
+/** Snapshot of every WARP slot. */
+export function warpSlotStatus(db: Database): WarpSlot[] {
+  const out: WarpSlot[] = []
+  for (let i = 1; i <= MAX_WARP_SLOTS; i++) {
+    const container = warpSlotName(i)
+    const running = containerRunning(container)
+    const row = readWarpSlotRow(db, i)
+    out.push({
+      slot: i,
+      container,
+      exitIp: row?.exit_ip ?? null,
+      status: running ? "running" : "stopped",
+      message: running ? `proxy http://${container}:${WARP_PORT}` : null,
+    })
+  }
+  return out
+}
+
+// A single in-flight ensure, so concurrent callers do not race each other.
+let ensureInFlight: Promise<WarpSlot[]> | null = null
+
+/**
+ * Ensure at least `count` WARP tunnels are running and verified. Reuses already-running
+ * slots first, then rolls new ones (each roll chat-probes the fresh IPv6).
+ */
+export async function ensureWarpTunnels(db: Database, count = 2): Promise<WarpSlot[]> {
+  if (ensureInFlight) return ensureInFlight
+  ensureInFlight = (async () => {
+    if (!existsSync(WIREPROXY_BIN) || !existsSync(WIREPROXY_CONF)) return []
+    const running: WarpSlot[] = []
+    for (let i = 1; i <= MAX_WARP_SLOTS; i++) {
+      const container = warpSlotName(i)
+      if (!containerRunning(container)) continue
+      const row = readWarpSlotRow(db, i)
+      const proxy = db.query("SELECT * FROM proxies WHERE ip = ? AND port = ?").get(container, WARP_PORT) as ProxyRow | null
+      if (!proxy) registerWarpSlot(db, i, row?.exit_ip ?? null)
+      else if (proxy.alive !== 1) markProxy(db, proxy.id, true, 40)
+      running.push({
+        slot: i,
+        container,
+        exitIp: row?.exit_ip ?? null,
+        status: "running",
+        message: `proxy http://${container}:${WARP_PORT}`,
+      })
+    }
+    if (running.length >= count) return running
+    for (let i = 1; i <= MAX_WARP_SLOTS && running.length < count; i++) {
+      if (containerRunning(warpSlotName(i))) continue
+      const s = await rollWarpSlot(db, i)
+      if (s.status === "running") running.push(s)
+    }
+    return running
+  })()
+  try {
+    return await ensureInFlight
+  } finally {
+    ensureInFlight = null
+  }
+}
+
+/**
+ * Proactively roll any running WARP slot whose IPv6 is burned or quota-stamped onto a new
+ * session, so the pool always holds fresh buckets before a client request lands.
+ */
+export async function refreshBurnedWarp(db: Database): Promise<WarpSlot[]> {
+  const now = Date.now()
+  const refreshed: WarpSlot[] = []
+  for (let i = 1; i <= MAX_WARP_SLOTS; i++) {
+    const container = warpSlotName(i)
+    if (!containerRunning(container)) continue
+    const exitIp = readWarpSlotRow(db, i)?.exit_ip ?? null
+    const row = db.query("SELECT * FROM proxies WHERE ip = ? AND port = ?").get(container, WARP_PORT) as ProxyRow | null
+    const quotaDrained = row !== null && row.quota_until !== null && row.quota_until > now
+    const ipBurned = exitIp !== null && isExitIpBurned(db, exitIp)
+    if (!quotaDrained && !ipBurned) continue
+    log(`slot ${i}: exit ${exitIp ?? "?"} is drained — rolling a new WARP session`)
+    const s = await rollWarpSlot(db, i, { avoidExitIp: exitIp ?? undefined })
+    if (s.status === "running") refreshed.push(s)
+  }
+  return refreshed
+}
+
+/** Slot number encoded in a WARP container name (ulcode-warp-3 -> 3). */
+function warpSlotOf(container: string): number {
+  const m = /^ulcode-warp-(\d+)$/.exec(container)
+  return m ? Number(m[1]) : 0
+}
+
+/** Pick a fresh WARP exit (not in `exclude`, not quota-stamped, not burned). */
+export function pickWarpExit(db: Database, exclude?: Set<string>, freshOnly = false): ProxyRow | null {
+  const now = Date.now()
+  const warp = listProxies(db, true, 500).filter((p) => p.source === "warp")
+  const isFresh = (p: ProxyRow) => {
+    if (p.quota_until !== null && p.quota_until > now) return false
+    const exitIp = readWarpSlotRow(db, warpSlotOf(p.ip))?.exit_ip
+    if (exitIp && isExitIpBurned(db, exitIp)) return false
+    return true
+  }
+  const usable = freshOnly ? warp.filter(isFresh) : warp
+  for (const p of usable) if (!exclude?.has(exitIdentity(db, p))) return p
+  return null
+}
+
+/** Record a 429 on a WARP exit against its real egress IPv6 (not the container name). */
+export function burnWarpExit(db: Database, exitRow: ProxyRow, retryAfterSec?: number | null): void {
+  if (exitRow.source !== "warp") return
+  const exitIp = readWarpSlotRow(db, warpSlotOf(exitRow.ip))?.exit_ip
+  if (exitIp) {
+    burnExitIp(db, exitIp, retryAfterSec)
+    log(`${exitRow.ip}: exit ${exitIp} hit free-tier limit — burned for ${Math.round(retryAfterSec ?? 3600)}s`)
+  }
+}
+
+/**
+ * Acquire a fresh WARP exit for a request: prefer a running slot whose IPv6 is still fresh,
+ * otherwise roll a slot (restart its tunnel = new IPv6) until the gateway answers 200.
+ * Returns null only when WARP is unavailable (caller falls back to the VPN pool).
+ */
+export async function rotateWarpExit(
+  db: Database,
+  exclude: Set<string>,
+): Promise<{ ok: boolean; proxy: ProxyRow | null; message: string }> {
+  const fresh = pickWarpExit(db, exclude, true)
+  if (fresh) {
+    const rotation = applyExit(db, fresh)
+    return { ok: true, proxy: fresh, message: `WARP exit ${fresh.ip} (epoch ${rotation.epoch.slice(0, 8)})` }
+  }
+  // No fresh WARP slot: roll one (or start the first).
+  const warp = listProxies(db, true, 500).filter((p) => p.source === "warp")
+  let slot = 1
+  const victim = warp.find((p) => !exclude.has(exitIdentity(db, p))) ?? warp[0] ?? null
+  if (victim) slot = warpSlotOf(victim.ip)
+  const s = await rollWarpSlot(db, slot, { avoidExitIp: readWarpSlotRow(db, slot)?.exit_ip ?? undefined })
+  if (s.status === "running") {
+    const row = db.query("SELECT * FROM proxies WHERE ip = ? AND port = ?").get(s.container, WARP_PORT) as ProxyRow | null
+    if (row) {
+      const rotation = applyExit(db, row)
+      return { ok: true, proxy: row, message: `rolled WARP ${s.container} -> ${s.exitIp ?? "?"} (epoch ${rotation.epoch.slice(0, 8)})` }
+    }
+  }
+  return { ok: false, proxy: null, message: s.message ?? "no WARP exit available" }
+}

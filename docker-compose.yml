@@ -1,0 +1,52 @@
+# ulcode — app + isolated egress worker.
+# The egress container is where every outbound IP connection happens. Limits + restart
+# policy mean a hung proxy or leaked socket is contained: Docker restarts only the worker,
+# so the host's SSH and the VPS never lose direction.
+services:
+  egress:
+    build:
+      context: .
+      dockerfile: docker/egress/Dockerfile
+    container_name: ulcode-egress
+    restart: unless-stopped
+    # Private network namespace; only this container talks to the outside world through proxies.
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      EGRESS_PORT: "28090"
+    ports:
+      - "28090:28090"
+    networks:
+      - ulcode-net
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://localhost:28090/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ulcode-app
+    restart: unless-stopped
+    depends_on:
+      - egress
+    environment:
+      # The app reaches the worker over the internal Docker network, not the host.
+      ULCODE_EGRESS_URL: "http://egress:28090"
+      ULCODE_DB: "/data/ulcode.sqlite"
+      PORT: "20789"
+    ports:
+      - "20789:20789"
+    volumes:
+      - ulcode-data:/data
+    networks:
+      - ulcode-net
+
+volumes:
+  ulcode-data:
+
+networks:
+  ulcode-net:
+    driver: bridge

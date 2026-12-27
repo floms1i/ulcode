@@ -1,0 +1,301 @@
+/**
+ * ulcode/engine/openai-proxy.ts — the OpenAI-compatible /v1 forwarder.
+ *
+ * Client requests to /v1/chat/completions and /v1/models are forwarded to the upstream
+ * gateway (OpenAI-compatible base URL) through the rotating exit pool. On a free-tier
+ * limit (429) or a dead proxy, the exit IP, vault key, and session identity are rotated
+ * and the call retried, so any OpenAI SDK client can point at ulcode and get quota-bypass.
+ *
+ * Free-tier gate (reverse-engineered, see engine/harness.ts): the gateway only grants a free
+ * bucket to requests that look like the real OpenCode CLI — CLI user-agent, a well-formed
+ * `x-opencode-session` id, `stream: true`, >=5 real-named tools and the harness system tail.
+ * The bucket itself is keyed to the **exit IP**, not the session id: one fresh IP answers
+ * ~39 requests, then 429 `FreeUsageLimitError` with a ~1h `retry-after`. A new session id is
+ * still minted per attempt so the wire shape matches the CLI, but the real reset comes from
+ * rotating to a fresh exit IP. Because the gate demands `stream: true`, non-streaming client
+ * calls are dressed as streaming upstream and the SSE chunks are aggregated back into a
+ * single JSON `chat.completion` response.
+ */
+import { egressRaw } from "./egress-client.ts"
+import { proxyUrl } from "./validator.ts"
+import { currentExit, exitIdentity } from "./rotator.ts"
+import { burnVpnExit, pickVpnExit, rotateExit } from "./vpn-pool.ts"
+import { burnWarpExit, pickWarpExit, rotateWarpExit } from "./warp-pool.ts"
+import { pickKey, secret } from "./apikey-vault.ts"
+import { classify } from "./quota-test.ts"
+import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
+import { clearProxyQuota, markProxyHostDead, markProxyQuota, type ProxyRow } from "../db.ts"
+import type { Database } from "bun:sqlite"
+
+/** Upstream OpenAI-compatible base URL (defaults to the OpenCode gateway). */
+export function upstreamBase(): string {
+  return (process.env["ULCODE_UPSTREAM"] ?? "https://opencode.ai/inference/openai/v1").replace(/\/+$/, "")
+}
+
+const JSON_HEADERS = { "content-type": "application/json" } as const
+
+/** Build an OpenAI-shaped error response. */
+function openaiError(status: number, message: string, type = "server_error"): Response {
+  return new Response(JSON.stringify({ error: { message, type, code: status } }), { status, headers: JSON_HEADERS })
+}
+
+export interface ProxyChatOptions {
+  /** Pass the client's own Authorization through when the vault has no key. */
+  clientAuth?: string | null
+  provider?: string
+  maxAttempts?: number
+}
+
+/**
+ * Forward a chat-completions request with automatic IP + key + session rotation. Returns
+ * the upstream Response verbatim on success when the client asked for a stream; aggregates
+ * the SSE stream into a JSON completion when it did not. On exhaustion returns the last
+ * upstream error so the client sees a real OpenAI-shaped failure.
+ */
+export async function proxyChat(db: Database, clientBody: unknown, opts: ProxyChatOptions = {}): Promise<Response> {
+  const url = `${upstreamBase()}/chat/completions`
+  const provider = opts.provider ?? "opencode"
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? 6)
+  const usedKeys = new Set<number>()
+  /** Hosts (ip:port) already tried this request — rotation avoids them while the pool lasts. */
+  const triedExits = new Set<string>()
+  let lastError: Response | null = null
+
+  const obj = (typeof clientBody === "object" && clientBody !== null ? clientBody : {}) as Record<string, unknown>
+  const wantsStream = obj["stream"] === true
+
+  // Server-side default reasoning effort: when the model has one configured and the client
+  // did not send its own, inject it — so CLI users get the effort without configuring
+  // variants in opencode ("provider/model#variant").
+  const modelId = typeof obj["model"] === "string" ? obj["model"] : ""
+  if (modelId && obj["reasoning_effort"] === undefined && obj["reasoning"] === undefined && obj["thinking"] === undefined) {
+    const row = db
+      .query(`SELECT reasoning_effort FROM models WHERE provider_id = ? AND (model_id = ? OR model_id = ?)`)
+      .get(provider, modelId, modelId.replace(/^[^/]+\//, "")) as { reasoning_effort: string | null } | undefined
+    const effort = row?.reasoning_effort
+    if (effort && effort !== "default") obj["reasoning_effort"] = effort
+  }
+
+  // Dress the body up as a genuine CLI call (stream:true, tools, harness system tail).
+  const upstreamBody = dressRequestBody(obj)
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // Secure a live exit that hasn't been tried yet this request and isn't inside a
+    // retry-after quota window; rotate off dead/tried/quota-drained ones.
+    const now = Date.now()
+    let exit = currentExit(db)
+    // Fresh exit sources in preference order: Cloudflare WARP (a new egress IPv6 on every
+    // reconnect, unlimited) then real VPN tunnels (residential IPs). Public proxies are
+    // burned at the gateway, so never sit on one while a WARP or VPN exit is available.
+    const sourceRank = (p: ProxyRow | null): number => (p === null ? 0 : p.source === "warp" ? 3 : p.source === "vpn-ovpn" ? 2 : 1)
+    const freshSourceAvailable =
+      exit !== null && sourceRank(exit) < 3 && (pickWarpExit(db, triedExits, true) !== null || pickVpnExit(db, triedExits, true) !== null)
+    if (
+      exit === null ||
+      exit.alive !== 1 ||
+      freshSourceAvailable ||
+      triedExits.has(exitIdentity(db, exit)) ||
+      (exit.quota_until !== null && exit.quota_until > now)
+    ) {
+      // Prefer rolling a WARP session (unlimited fresh IPv6s); fall back to a fresh VPN
+      // tunnel, then the public pool.
+      let rotated = await rotateWarpExit(db, triedExits)
+      if (!rotated.ok || rotated.proxy === null) {
+        const r = await rotateExit(db, triedExits)
+        rotated = { ok: r.ok, proxy: r.proxy, message: r.message }
+      }
+      if (!rotated.ok || rotated.proxy === null) {
+        return openaiError(503, "ulcode: no alive exits to route through. Let the autopilot scrape/validate.")
+      }
+      exit = rotated.proxy
+    }
+    // If rotation fell back to an already-tried exit (pool exhausted), stop instead of
+    // hammering the same drained IP with new session ids.
+    if (triedExits.has(exitIdentity(db, exit))) {
+      return lastError ?? openaiError(429, "ulcode: every alive exit hit the free-tier limit")
+    }
+    triedExits.add(exitIdentity(db, exit))
+
+    // Attach a vault key (skipping depleted ones); fall back to the client's own auth, then
+    // to the CLI's own anonymous credential (`Bearer public`) — that is what the real
+    // opencode binary sends on the free tier.
+    const key = pickKey(db, provider, usedKeys)
+    const keySecret = key ? secret(db, key.id) : null
+    const clientAuth = opts.clientAuth && /^Bearer\s+(public|anonymous)\s*$/i.test(opts.clientAuth) ? opts.clientAuth : null
+    const auth = keySecret ? `Bearer ${keySecret}` : clientAuth ?? "Bearer public"
+    // Fresh session id per attempt: the free bucket is keyed to the exit IP, but the CLI
+    // fingerprint still requires a well-formed session id, and a new one keeps session-scoped
+    // state from leaking between attempts. Headers mimic the real CLI (UA + session aliases).
+    const sessionId = mintSessionId()
+    const headers = harnessHeaders(sessionId, { "Content-Type": "application/json" })
+    if (auth) headers["Authorization"] = auth
+
+    // Streaming responses stay open for minutes, so the worker's timeout only bounds
+    // connect+headers (it clears its abort timer as soon as headers arrive); 15s keeps a
+    // hung proxy from eating the whole request budget while still allowing slow exits.
+    const attemptStarted = Date.now()
+    console.log(
+      `[ulcode] /v1 chat attempt ${attempt}/${maxAttempts}: exit=${exit.ip}:${exit.port} key=${key ? key.id : "none"} stream=${wantsStream} sid=${sessionId.slice(0, 18)}`,
+    )
+
+    let res: Response
+    try {
+      res = await egressRaw({
+        url,
+        method: "POST",
+        proxy: proxyUrl(exit),
+        headers,
+        body: JSON.stringify(upstreamBody),
+        timeoutMs: 15_000,
+      })
+    } catch (err) {
+      // Transport failure: this exit is dead. Mark it, rotate, retry.
+      markProxyHostDead(db, exit.ip, exit.port)
+      triedExits.add(exitIdentity(db, exit))
+      const r = await rotateExit(db, triedExits)
+      if (!r.ok || r.proxy === null) return openaiError(503, `ulcode: exit failed and none remain: ${String(err)}`)
+      continue
+    }
+    console.log(`[ulcode] /v1 chat attempt ${attempt}: exit=${exit.ip}:${exit.port} -> HTTP ${res.status} in ${Date.now() - attemptStarted}ms`)
+
+    // Success: this exit's free-tier bucket is live — clear any stale quota stamp, then hand
+    // the upstream response straight back. If the client asked for JSON but the gate forced
+    // SSE upstream, aggregate the stream into one chat.completion object.
+    if (res.status === 200) {
+      clearProxyQuota(db, exit.ip, exit.port)
+      if (wantsStream) return res
+      return aggregateSseToJson(res, obj)
+    }
+
+    // Worker-level transport failure (dead proxy / connect timeout) arrives as a 5xx JSON
+    // envelope instead of an upstream response: this exit is unusable right now. Mark it
+    // dead, rotate to a fresh one, and retry.
+    if (res.status === 502 || res.status === 504) {
+      const text = await res.text().catch(() => "")
+      markProxyHostDead(db, exit.ip, exit.port)
+      triedExits.add(exitIdentity(db, exit))
+      lastError = openaiError(502, `ulcode: exit ${exit.ip} failed: ${text.slice(0, 160)}`)
+      const r = await rotateExit(db, triedExits)
+      if (!r.ok || r.proxy === null) return lastError
+      continue
+    }
+
+    // Failure: read the body to classify, then rotate IP/key/session and retry where it helps.
+    const text = await res.text().catch(() => "")
+    const quota = classify(res.status, text)
+
+    if (quota === "limited" || res.status === 429) {
+      // The proxy works — the gateway is rate-limiting this exit's free-tier bucket, not the
+      // exit being dead. Stamp the retry-after window so the rotator ranks fresh buckets
+      // first, record the real exit IP as burned (so the same residential IP is not retried
+      // via another config), avoid this host for this request, and let the next attempt
+      // rotate to a fresh IP + fresh session identity + next key.
+      const retryAfter = Number(res.headers.get("retry-after"))
+      markProxyQuota(db, exit.ip, exit.port, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null)
+      burnVpnExit(db, exit, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null)
+      burnWarpExit(db, exit, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null)
+      triedExits.add(exitIdentity(db, exit))
+      if (key) usedKeys.add(key.id)
+      lastError = rebuild(text, res)
+      continue
+    }
+    if (quota === "auth" && key) {
+      // Bad credential: drop this key, try the next (no IP change needed).
+      usedKeys.add(key.id)
+      lastError = rebuild(text, res)
+      continue
+    }
+    // unavailable / other: no rotation will help; pass the upstream error through.
+    return rebuild(text, res)
+  }
+
+  return lastError ?? openaiError(429, "ulcode: all rotation attempts hit the free-tier limit")
+}
+
+/**
+ * Aggregate an OpenAI SSE stream into a single non-streaming `chat.completion` JSON body.
+ * Used when the client requested `stream: false` but the upstream gate requires streaming.
+ */
+async function aggregateSseToJson(res: Response, requestBody: Record<string, unknown>): Promise<Response> {
+  const text = await res.text().catch(() => "")
+  let id = `chatcmpl-${Date.now()}`
+  let created = Math.floor(Date.now() / 1000)
+  let model = typeof requestBody["model"] === "string" ? (requestBody["model"] as string) : "unknown"
+  let content = ""
+  let reasoning = ""
+  let finishReason: string | null = null
+  let usage: unknown = undefined
+  let role = "assistant"
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line.startsWith("data:")) continue
+    const data = line.slice(5).trim()
+    if (!data || data === "[DONE]") continue
+    try {
+      const chunk = JSON.parse(data) as {
+        id?: string
+        created?: number
+        model?: string
+        usage?: unknown
+        choices?: Array<{
+          finish_reason?: string | null
+          delta?: { role?: string; content?: string | null; reasoning?: string | null }
+          message?: { role?: string; content?: string | null; reasoning?: string | null }
+        }>
+      }
+      if (typeof chunk.id === "string" && chunk.id) id = chunk.id
+      if (typeof chunk.created === "number") created = chunk.created
+      if (typeof chunk.model === "string" && chunk.model) model = chunk.model
+      if (chunk.usage) usage = chunk.usage
+      const c = chunk.choices?.[0]
+      if (c) {
+        if (typeof c.finish_reason === "string") finishReason = c.finish_reason
+        const delta = c.delta ?? c.message
+        if (delta) {
+          if (typeof delta.role === "string") role = delta.role
+          if (typeof delta.content === "string") content += delta.content
+          if (typeof delta.reasoning === "string") reasoning += delta.reasoning
+        }
+      }
+    } catch {
+      // ignore malformed chunk lines
+    }
+  }
+
+  const message: Record<string, unknown> = { role, content: content || null }
+  if (reasoning) message["reasoning"] = reasoning
+  const completion = {
+    id,
+    object: "chat.completion",
+    created,
+    model,
+    choices: [{ index: 0, message, finish_reason: finishReason ?? "stop" }],
+    ...(usage ? { usage } : {}),
+  }
+  return new Response(JSON.stringify(completion), { status: 200, headers: JSON_HEADERS })
+}
+
+/** Rebuild a fresh Response from already-read text (the original body is consumed). */
+function rebuild(text: string, res: Response): Response {
+  return new Response(text, {
+    status: res.status,
+    headers: { "content-type": res.headers.get("content-type") ?? "application/json" },
+  })
+}
+
+/**
+ * Forward GET /v1/models to the upstream gateway (no rotation needed — it is not quota-bound).
+ * Falls back to an OpenAI-shaped list built from the synced catalog if the gateway is down.
+ */
+export async function proxyModels(db: Database, fallback: { id: string; name: string }[]): Promise<Response> {
+  try {
+    const res = await egressRaw({ url: `${upstreamBase()}/models`, method: "GET", timeoutMs: 20_000 })
+    if (res.status === 200) return res
+  } catch {
+    // fall through to the catalog-built list
+  }
+  const now = Math.floor(Date.now() / 1000)
+  const data = fallback.map((m) => ({ id: m.id, object: "model", created: now, owned_by: "opencode", name: m.name }))
+  return new Response(JSON.stringify({ object: "list", data }), { status: 200, headers: JSON_HEADERS })
+}

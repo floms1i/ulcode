@@ -1,0 +1,19 @@
+# runtime data
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+
+# tunnel configs & secrets
+ovpn-auto/
+*.ovpn
+/root/warp/
+warp/
+profile.json
+wireproxy.conf
+
+# node / build
+node_modules/
+dist/
+*.log
+.DS_Store
