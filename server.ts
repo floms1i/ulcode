@@ -75,13 +75,28 @@ const app = new Hono()
 // ---------- operator auth ----------
 const COOKIE = "ulcode_session"
 /** The Bun server handle — declared early so auth routes can resolve the client IP.
- *  Binds to loopback by default: the dashboard is reached via SSH tunnel / local use only.
- *  Set ULCODE_BIND=0.0.0.0 to expose it deliberately. */
-const server = Bun.serve({
-  hostname: process.env["ULCODE_BIND"] ?? "127.0.0.1",
-  port: PORT,
-  fetch: app.fetch,
-})
+ *  Loopback-only by default: binds BOTH 127.0.0.1 and ::1 so clients whose
+ *  runtime resolves localhost to IPv6 (undici, many Node/Bun tools) still
+ *  connect. Set ULCODE_BIND (e.g. 0.0.0.0) to expose deliberately. */
+const servers = process.env["ULCODE_BIND"]
+  ? [Bun.serve({ hostname: process.env["ULCODE_BIND"], port: PORT, fetch: app.fetch })]
+  : [
+      Bun.serve({ hostname: "127.0.0.1", port: PORT, fetch: app.fetch }),
+      Bun.serve({ hostname: "::1", port: PORT, fetch: app.fetch }),
+    ]
+
+/** Client IP for the login guard — whichever server handle took the connection. */
+function clientIP(req: Request): string | undefined {
+  for (const s of servers) {
+    try {
+      const ip = s.requestIP(req)
+      if (ip) return ip.address
+    } catch {
+      /* not this handle's connection */
+    }
+  }
+  return undefined
+}
 
 function authed(c: Context): boolean {
   // Session rides an httpOnly cookie (browser) or a Bearer token (API/script use).
@@ -98,7 +113,7 @@ auth.post("/login", async (c) => {
   const realIp =
     c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
     c.req.header("x-real-ip") ||
-    server.requestIP(c.req.raw)?.address ||
+    clientIP(c.req.raw) ||
     "unknown"
   const verdict = guardCheck(db, realIp)
   if (!verdict.allowed) {
@@ -202,5 +217,5 @@ app.notFound((c) => {
   return c.text("not found", 404)
 })
 
-console.log(`[ulcode] dashboard + API on http://localhost:${server.port}`)
+console.log(`[ulcode] dashboard + API on http://localhost:${PORT} (${servers.length} loopback listener${servers.length > 1 ? "s" : ""})`)
 console.log(`[ulcode] egress worker: ${process.env["ULCODE_EGRESS_URL"] ?? "http://localhost:28090 (host fallback)"}`)
