@@ -136,13 +136,34 @@ export interface SmartChatResult {
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { "content-type": "application/json" },
+    credentials: "same-origin",
     ...init,
   })
+  if (res.status === 401 && !path.startsWith("/api/auth")) {
+    // Session expired — reload so the login screen takes over.
+    window.location.reload()
+    throw new Error("unauthorized")
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => "")
     throw new Error(`${res.status} ${text || res.statusText}`)
   }
   return (await res.json()) as T
+}
+
+export const authApi = {
+  state: () => req<{ authed: boolean; mustChange: boolean }>("/api/auth/state"),
+  login: (password: string) =>
+    req<{ ok: boolean; mustChange: boolean; token: string }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  logout: () => req<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  changePassword: (current: string, next: string) =>
+    req<{ ok: boolean }>("/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ current, next }),
+    }),
 }
 
 export const api = {

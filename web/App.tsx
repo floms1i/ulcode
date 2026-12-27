@@ -3,7 +3,7 @@
  * Visual language: warm cream canvas, white cards w/ soft shadow, coral accent, SVG icons.
  */
 import { useCallback, useEffect, useState } from "react"
-import { api, type Status, type WarpSlot, type VpnSlot, type ModelSummary } from "./api.ts"
+import { api, authApi, type Status, type WarpSlot, type VpnSlot, type ModelSummary } from "./api.ts"
 import { Dot } from "./components/ui.tsx"
 import {
   IconGauge,
@@ -15,8 +15,10 @@ import {
   IconSun,
   IconMoon,
   IconNetwork,
+  IconLogout,
 } from "./icons.tsx"
 import { IconTerminal } from "./icons.tsx"
+import { LoginScreen, ChangePasswordScreen } from "./components/LoginScreen.tsx"
 import ExitsPage from "./components/ExitsPage.tsx"
 import TokensPage from "./components/TokensPage.tsx"
 import ModelsPage from "./components/ModelsPage.tsx"
@@ -24,6 +26,7 @@ import KeysPage from "./components/KeysPage.tsx"
 import OverviewPage from "./components/OverviewPage.tsx"
 
 type Page = "overview" | "exits" | "tokens" | "models" | "keys"
+type Gate = "checking" | "login" | "change" | "ready"
 
 const NAV: { id: Page; label: string; group: string; icon: React.ReactNode }[] = [
   { id: "overview", label: "Overview", group: "", icon: <IconGauge size={16} /> },
@@ -64,6 +67,7 @@ function Logo() {
 }
 
 export default function App() {
+  const [gate, setGate] = useState<Gate>("checking")
   const [page, setPage] = useState<Page>(() => {
     const h = window.location.hash.replace("#", "")
     return (NAV.some((n) => n.id === h) ? h : "overview") as Page
@@ -73,6 +77,27 @@ export default function App() {
   const [warp, setWarp] = useState<WarpSlot[]>([])
   const [vpn, setVpn] = useState<VpnSlot[]>([])
   const [summary, setSummary] = useState<ModelSummary | null>(null)
+
+  // Auth gate: check session on mount; show login / forced change / dashboard accordingly.
+  useEffect(() => {
+    authApi
+      .state()
+      .then((s) => setGate(s.authed ? (s.mustChange ? "change" : "ready") : "login"))
+      .catch(() => setGate("login"))
+  }, [])
+
+  const onAuthed = useCallback(() => {
+    // After login (or password change) re-check state and open the dashboard.
+    authApi
+      .state()
+      .then((s) => setGate(s.authed ? (s.mustChange ? "change" : "ready") : "login"))
+      .catch(() => setGate("login"))
+  }, [])
+
+  async function onLogout() {
+    await authApi.logout().catch(() => {})
+    setGate("login")
+  }
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark)
@@ -95,6 +120,17 @@ export default function App() {
     const t = setInterval(refresh, 6000)
     return () => clearInterval(t)
   }, [refresh])
+
+  // Auth gates render standalone screens.
+  if (gate === "checking") {
+    return (
+      <div className="flex min-h-screen items-center justify-center" style={{ background: "var(--bg)", color: "var(--text-3)" }}>
+        <span className="text-[13px]">loading…</span>
+      </div>
+    )
+  }
+  if (gate === "login") return <LoginScreen onDone={onAuthed} />
+  if (gate === "change") return <ChangePasswordScreen onDone={onAuthed} />
 
   return (
     <div className="flex min-h-screen" style={{ background: "var(--bg)" }}>
@@ -131,6 +167,10 @@ export default function App() {
           <button className="nav-item" onClick={() => setDark(!dark)}>
             {dark ? <IconSun size={15} /> : <IconMoon size={15} />}
             {dark ? "Light mode" : "Dark mode"}
+          </button>
+          <button className="nav-item" onClick={onLogout} style={{ color: "var(--bad)" }}>
+            <IconLogout size={15} />
+            Sign out
           </button>
         </div>
       </aside>

@@ -8,11 +8,13 @@ import { serveStatic } from "hono/bun"
 import { Hono } from "hono"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
+import { setCookie } from "hono/cookie"
 import { openDb } from "./db.ts"
 import { syncFromGateway } from "./engine/models.ts"
 import { startAutoPilot } from "./engine/autopilot.ts"
 import { ensureTunnels, listOvpnConfigs } from "./engine/vpn-pool.ts"
 import { ensureWarpTunnels } from "./engine/warp-pool.ts"
+import { ensureOperator, login, logout, checkSession, changePassword, mustChangePassword, guardCheck, guardFail, guardClear, guardSnapshot } from "./engine/operator-auth.ts"
 import { ipRoutes } from "./routes/ip.ts"
 import { apikeyRoutes } from "./routes/apikey.ts"
 import { modelRoutes } from "./routes/model.ts"
@@ -23,6 +25,9 @@ const PORT = Number(process.env["PORT"] ?? 20789)
 const WEB_DIST = join(import.meta.dir, "web", "dist")
 
 const db = openDb()
+
+// Operator auth bootstrap: default password "123456", must be changed at first login.
+ensureOperator(db)
 
 // Kick off an initial catalog sync in the background so the dashboard has the gateway's
 // live model list (with real context windows) without waiting on a manual action.
@@ -67,6 +72,69 @@ if ((process.env["ULCODE_AUTOPILOT"] ?? "1") !== "0") {
 
 const app = new Hono()
 
+// ---------- operator auth ----------
+const COOKIE = "ulcode_session"
+/** The Bun server handle — declared early so auth routes can resolve the client IP. */
+const server = Bun.serve({
+  port: PORT,
+  fetch: app.fetch,
+})
+
+function authed(c: { req: { header: (n: string) => string | undefined } & { raw?: unknown } }): boolean {
+  const h = c.req.header("authorization")
+  const bearer = h?.startsWith("Bearer ") ? h.slice(7) : undefined
+  return checkSession(db, bearer)
+}
+
+// /api/auth/* — login, logout, session state, password change.
+const auth = new Hono()
+auth.get("/state", (c) => c.json({ authed: authed(c), mustChange: mustChangePassword(db), lockouts: guardSnapshot(db) }))
+auth.post("/login", async (c) => {
+  // fail2ban: escalating lockout per source IP before touching the password check.
+  const realIp =
+    c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+    c.req.header("x-real-ip") ||
+    server.requestIP(c.req.raw)?.address ||
+    "unknown"
+  const verdict = guardCheck(db, realIp)
+  if (!verdict.allowed) {
+    return c.json({ ok: false, error: `too many attempts — locked for ${verdict.retryAfterSec}s` }, 429)
+  }
+  const body = await c.req.json().catch(() => ({}))
+  const res = login(db, typeof body.password === "string" ? body.password : "")
+  if (!res.ok) {
+    guardFail(db, realIp)
+    return c.json({ ok: false, error: res.error }, 401)
+  }
+  guardClear(db, realIp)
+  if (res.session) setCookie(c, COOKIE, res.session, { httpOnly: true, sameSite: "Lax", path: "/", maxAge: 12 * 3600 })
+  return c.json({ ok: true, mustChange: res.mustChange === true, token: res.session })
+})
+auth.post("/logout", (c) => {
+  const h = c.req.header("authorization")
+  logout(db, h?.startsWith("Bearer ") ? h.slice(7) : undefined)
+  setCookie(c, COOKIE, "", { maxAge: 0, path: "/" })
+  return c.json({ ok: true })
+})
+auth.post("/password", async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  // The very first change may ride the fresh login session; afterwards a valid session is required.
+  if (!mustChangePassword(db) && !authed(c)) return c.json({ ok: false, error: "unauthorized" }, 401)
+  const res = changePassword(db, typeof body.current === "string" ? body.current : "", typeof body.next === "string" ? body.next : "")
+  if (!res.ok) return c.json({ ok: false, error: res.error }, 400)
+  return c.json({ ok: true })
+})
+app.route("/api/auth", auth)
+
+// ---------- dashboard gate ----------
+// Everything under /api (except /api/health and /api/auth/*) needs a valid session.
+app.use("/api/*", async (c, next) => {
+  const p = c.req.path
+  if (p === "/api/health" || p.startsWith("/api/auth/")) return next()
+  if (!authed(c)) return c.json({ ok: false, error: "unauthorized — login at the dashboard" }, 401)
+  return next()
+})
+
 // Health probe for the app itself (the worker has its own /health inside Docker).
 app.get("/api/health", (c) => c.json({ ok: true, service: "ulcode", port: PORT }))
 
@@ -80,6 +148,7 @@ app.route("/api/autopilot", autopilotRoutes(db))
 app.route("/v1", openaiRoutes(db))
 
 // Serve the dashboard. Built assets take priority; fall back to a hint when absent.
+// The SPA itself is public (login screen lives in the app); data is gated at /api.
 if (existsSync(WEB_DIST)) {
   app.use("/*", serveStatic({ root: WEB_DIST }))
   app.get("*", serveStatic({ path: join(WEB_DIST, "index.html"), root: WEB_DIST }))
@@ -97,11 +166,6 @@ app.notFound((c) => {
     return c.html(Bun.file(index).text())
   }
   return c.text("not found", 404)
-})
-
-const server = Bun.serve({
-  port: PORT,
-  fetch: app.fetch,
 })
 
 console.log(`[ulcode] dashboard + API on http://localhost:${server.port}`)

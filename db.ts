@@ -201,6 +201,31 @@ export function migrate(db: Database): void {
       revoked INTEGER NOT NULL DEFAULT 0
     );
 
+    -- Dashboard operator auth. password_hash = scrypt(salt+password); the default install
+    -- password is "123456" and must be changed at first login (must_change = 1).
+    CREATE TABLE IF NOT EXISTS operator_auth (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      password_hash TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      must_change INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    -- Bearer sessions for the dashboard (opaque random token, 12h sliding window).
+    CREATE TABLE IF NOT EXISTS operator_sessions (
+      token TEXT PRIMARY KEY,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+
+    -- Fail2ban: failed dashboard-login attempts per source IP with escalating lockout.
+    CREATE TABLE IF NOT EXISTS login_guard (
+      ip TEXT PRIMARY KEY,
+      fails INTEGER NOT NULL DEFAULT 0,
+      locked_until INTEGER,
+      last_fail INTEGER
+    );
+
     CREATE INDEX IF NOT EXISTS idx_proxies_alive ON proxies(alive);
     CREATE INDEX IF NOT EXISTS idx_proxies_latency ON proxies(latency_ms);
   `)
