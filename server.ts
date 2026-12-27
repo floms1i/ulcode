@@ -74,8 +74,11 @@ const app = new Hono()
 
 // ---------- operator auth ----------
 const COOKIE = "ulcode_session"
-/** The Bun server handle — declared early so auth routes can resolve the client IP. */
+/** The Bun server handle — declared early so auth routes can resolve the client IP.
+ *  Binds to loopback by default: the dashboard is reached via SSH tunnel / local use only.
+ *  Set ULCODE_BIND=0.0.0.0 to expose it deliberately. */
 const server = Bun.serve({
+  hostname: process.env["ULCODE_BIND"] ?? "127.0.0.1",
   port: PORT,
   fetch: app.fetch,
 })
