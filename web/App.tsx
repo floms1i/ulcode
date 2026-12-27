@@ -3,7 +3,7 @@
  * Visual language: warm cream canvas, white cards w/ soft shadow, coral accent, SVG icons.
  */
 import { useCallback, useEffect, useState } from "react"
-import { api, authApi, type Status, type WarpSlot, type VpnSlot, type ModelSummary } from "./api.ts"
+import { api, authApi, setUnauthorizedHandler, type Status, type WarpSlot, type VpnSlot, type ModelSummary } from "./api.ts"
 import { Dot } from "./components/ui.tsx"
 import {
   IconGauge,
@@ -80,6 +80,7 @@ export default function App() {
 
   // Auth gate: check session on mount; show login / forced change / dashboard accordingly.
   useEffect(() => {
+    setUnauthorizedHandler(() => setGate("login"))
     authApi
       .state()
       .then((s) => setGate(s.authed ? (s.mustChange ? "change" : "ready") : "login"))
@@ -115,11 +116,13 @@ export default function App() {
     if (r[3].status === "fulfilled") setSummary(r[3].value.summary)
   }, [])
 
+  // Data polling only runs while the dashboard is actually open (never while gated).
   useEffect(() => {
+    if (gate !== "ready") return
     refresh()
     const t = setInterval(refresh, 6000)
     return () => clearInterval(t)
-  }, [refresh])
+  }, [refresh, gate])
 
   // Auth gates render standalone screens.
   if (gate === "checking") {

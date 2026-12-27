@@ -133,6 +133,12 @@ export interface SmartChatResult {
   error?: string
 }
 
+/** Registered by App so a dead session flips the UI to the login screen (no reload). */
+let onUnauthorized: (() => void) | null = null
+export function setUnauthorizedHandler(fn: () => void): void {
+  onUnauthorized = fn
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { "content-type": "application/json" },
@@ -140,8 +146,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   })
   if (res.status === 401 && !path.startsWith("/api/auth")) {
-    // Session expired — reload so the login screen takes over.
-    window.location.reload()
+    onUnauthorized?.()
     throw new Error("unauthorized")
   }
   if (!res.ok) {
