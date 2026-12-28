@@ -8,6 +8,7 @@
  * leaves this machine except to Cloudflare's registration endpoint.
  */
 import { generateKeyPairSync } from "node:crypto"
+import { chmodSync } from "node:fs"
 import { join } from "node:path"
 
 const WARP_DIR = import.meta.dir
@@ -39,6 +40,7 @@ const res = await fetch("https://api.cloudflareclient.com/v0a2158/reg", {
     Accept: "application/json",
   },
   body: JSON.stringify(payload),
+  signal: AbortSignal.timeout(20_000),
 })
 const text = await res.text()
 if (!res.ok) {
@@ -66,6 +68,7 @@ const endpoint = peerHost.includes(":") ? peerHost : `${peerHost}:${peerPort}`
 
 const profile = { priv, pub, v4, v6, peerKey: peer.public_key, endpoint }
 await Bun.write(PROFILE_PATH, JSON.stringify(profile, null, 2))
+chmodSync(PROFILE_PATH, 0o600)
 
 const conf = `[Interface]
 Address = ${v4}/32, ${v6}/128
@@ -83,6 +86,7 @@ PersistentKeepalive = 15
 BindAddress = 0.0.0.0:24001
 `
 await Bun.write(CONF_PATH, conf)
+chmodSync(CONF_PATH, 0o600)
 console.log(`Wrote ${PROFILE_PATH}`)
 console.log(`Wrote ${CONF_PATH}`)
 console.log(`WARP interface: v4=${v4} v6=${v6} peer=${peer.public_key} endpoint=${endpoint}`)

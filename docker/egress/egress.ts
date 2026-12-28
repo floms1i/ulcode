@@ -35,9 +35,11 @@ interface FetchRequest {
   timeoutMs?: number
   /** When true, pipe the raw upstream response (status + content-type + body) instead of the JSON envelope. */
   raw?: boolean
+  /** Opt-in: report the worker's observed egress IP (costs one extra api.ipify.org call). */
+  wantEgressIp?: boolean
 }
 
-/** Read the request body with a hard byte cap. */
+/** Read the request body with a hard byte cap; throws when the cap is exceeded. */
 async function readBody(req: Request): Promise<string> {
   const reader = req.body?.getReader()
   if (!reader) return ""
@@ -47,12 +49,12 @@ async function readBody(req: Request): Promise<string> {
     const { done, value } = await reader.read()
     if (done) break
     if (!value) continue
+    if (total + value.byteLength > MAX_BODY) {
+      await reader.cancel().catch(() => {})
+      throw new Error("request body too large")
+    }
     chunks.push(value)
     total += value.byteLength
-    if (total > MAX_BODY) {
-      await reader.cancel().catch(() => {})
-      break
-    }
   }
   return new TextDecoder().decode(Buffer.concat(chunks.map((c) => Buffer.from(c))))
 }
@@ -136,7 +138,7 @@ function errorEnvelope(started: number, error: string, status = 502): Response {
       ms: Date.now() - started,
       error,
     },
-    { status },
+    { status, headers: { "x-ulcode-egress-error": "1" } },
   )
 }
 
@@ -166,8 +168,9 @@ const server = Bun.serve({
       let body: FetchRequest
       try {
         body = JSON.parse(await readBody(req)) as FetchRequest
-      } catch {
-        return errorEnvelope(started, "invalid json body", 400)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return errorEnvelope(started, msg === "request body too large" ? msg : "invalid json body", msg === "request body too large" ? 413 : 400)
       }
       if (!body || typeof body.url !== "string" || !body.url) return errorEnvelope(started, "url is required", 400)
       try {
@@ -254,7 +257,7 @@ const server = Bun.serve({
           status: res.status,
           headers: Object.fromEntries(res.headers.entries()),
           body: text,
-          egressIp: await echoIp(body.proxy),
+          egressIp: body.wantEgressIp === true ? await echoIp(body.proxy) : null,
           ms: Date.now() - started,
         })
       } catch (err) {

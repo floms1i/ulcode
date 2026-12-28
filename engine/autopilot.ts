@@ -21,7 +21,8 @@ import { GATEWAY_CHAT } from "./models.ts"
 import { classify } from "./quota-test.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
 import { pickKey, secret } from "./apikey-vault.ts"
-import { clearProxyQuota, listProxies, markProxyHostDead, markProxyQuota, getRotation } from "../db.ts"
+import { cachedConfigExit, clearProxyQuota, isExitIpBurned, listProxies, markProxyHostDead, markProxyQuota, getRotation } from "../db.ts"
+import { debugLog } from "./log.ts"
 import type { Database } from "bun:sqlite"
 
 /** Minimum alive exits before the loop scrapes more; below this the pool is considered thin. */
@@ -122,7 +123,8 @@ async function runCycleUnlocked(db: Database): Promise<AutoPilotState> {
     // fresh free-tier bucket, so this is the primary unlimited exit source. Roll any slot
     // whose IPv6 is already drained. Respect ULCODE_WARP_POOL=0 even after boot.
     if (warpPoolEnabled()) {
-      const warpSlots = await ensureWarpTunnels(db, 2)
+      const warpCount = Math.max(1, Math.floor(Number(process.env["ULCODE_WARP_SLOTS"] ?? 2) || 2))
+      const warpSlots = await ensureWarpTunnels(db, warpCount)
       if (warpSlots.length > 0) {
         state.lastRotation = `warp: ${warpSlots.map((s) => `${s.container}=${s.exitIp ?? "?"}`).join(", ")}`
       }
@@ -135,15 +137,20 @@ async function runCycleUnlocked(db: Database): Promise<AutoPilotState> {
     // Keep the residential VPN tunnel pool alive as a secondary exit source (and fallback
     // when WARP is unavailable). Respect ULCODE_VPN_POOL=0 for both replenish and tunnels.
     if (vpnPoolEnabled()) {
-      // Replenish the .ovpn config pool from VPN Gate when it runs low: burned exit IPs make
-      // old configs useless, and VPN Gate publishes fresh servers continuously.
-      if (listOvpnConfigs().length < 40) {
+      // Replenish the .ovpn config pool from VPN Gate when usable configs run low: burned
+      // configs stay on disk but must not count as fresh capacity.
+      const usableConfigs = listOvpnConfigs().filter((c) => {
+        const cached = cachedConfigExit(db, c)
+        return !(cached && isExitIpBurned(db, cached))
+      }).length
+      if (usableConfigs < 40) {
         const rep = await replenishOvpnConfigs(db, { maxNew: 30 })
         if (rep.written > 0) state.lastRotation = `vpn configs: +${rep.written} from VPN Gate (${rep.fetched} servers)`
         if (rep.error) console.warn(`[ulcode] vpn-gate replenish: ${rep.error}`)
       }
 
-      const slots = await ensureTunnels(db, 2)
+      const vpnCount = Math.max(1, Math.floor(Number(process.env["ULCODE_VPN_SLOTS"] ?? 2) || 2))
+      const slots = await ensureTunnels(db, vpnCount)
       if (slots.length > 0) state.lastRotation = `vpn tunnels: ${slots.map((s) => `${s.container}=${s.exitIp ?? "?"}`).join(", ")}`
       const refreshed = await refreshBurnedTunnels(db)
       if (refreshed.length > 0) {
@@ -202,7 +209,8 @@ export interface SmartChatResult {
  */
 export async function smartChat(db: Database, opts: SmartChatOptions): Promise<SmartChatResult> {
   const provider = opts.provider ?? "opencode"
-  const maxAttempts = Math.max(1, opts.maxAttempts ?? 5)
+  const rawMax = opts.maxAttempts ?? 5
+  const maxAttempts = Math.max(1, Math.min(10, Number.isFinite(rawMax) ? Math.floor(rawMax) : 5))
   // A model disabled in the dashboard is not routable.
   const modelRow = db
     .query(
@@ -260,17 +268,18 @@ export async function smartChat(db: Database, opts: SmartChatOptions): Promise<S
     }
 
     // 2. Pick a vault key (skipping ones already tried), recover its secret. An explicit
-    // per-call apiKey override always wins over the vault.
-    const key = pickKey(db, provider, usedKeys)
+    // per-call apiKey override replaces the vault entirely: no vault key is selected,
+    // reported, or consumed when the explicit key fails.
+    const key = opts.apiKey ? null : pickKey(db, provider, usedKeys)
     const keySecret = opts.apiKey ?? (key ? secret(db, key.id) : null)
     const sessionId = mintSessionId()
-    console.log(
+    debugLog(
       `[ulcode] smartChat attempt ${attempt}: provider=${provider} key=${key ? key.id : "none"} sid=${sessionId.slice(0, 18)} usedKeys=[${[...usedKeys]}]`,
     )
     // CLI fingerprint: well-formed session id + CLI user-agent. The gateway only grants a
     // free-tier session bucket to requests that look like the real OpenCode CLI.
     const headers = harnessHeaders(sessionId, { "Content-Type": "application/json" })
-    if (keySecret) headers["Authorization"] = `Bearer ${keySecret}`
+    headers["Authorization"] = `Bearer ${keySecret ?? "public"}`
 
     // 3. Send through the live exit via the egress layer. Free tier requires stream:true,
     // so the probe body is dressed as a CLI call (stream + tools + harness system tail).
@@ -289,6 +298,22 @@ export async function smartChat(db: Database, opts: SmartChatOptions): Promise<S
       timeoutMs: 15_000,
     })
 
+    // Worker auth/config error: not the exit's fault — report without poisoning the pool.
+    if (res.error?.startsWith("egress worker error")) {
+      return {
+        ok: false,
+        model: opts.model,
+        attempts: attempt,
+        rotations,
+        status: res.status,
+        exitIp: exit.ip,
+        keyId: key?.id ?? null,
+        keysTried: usedKeys.size,
+        state: "error",
+        detail: res.error,
+        error: res.error,
+      }
+    }
     // Transport-level failure (proxy dead/unreachable/timeout): this exit is useless right
     // now. Mark it dead, rotate to a fresh one, and retry — this is the core auto-bypass.
     if (!res.ok && (res.status === 502 || res.status === 504 || res.status === 0 || res.error)) {
@@ -376,10 +401,15 @@ export async function smartChat(db: Database, opts: SmartChatOptions): Promise<S
       // is enough to reset quota; only an auth failure should discard a key.
       continue
     }
-    if (quota === "auth" && key) {
-      // Bad credential: drop this key and retry with the next one (no IP change needed).
-      usedKeys.add(key.id)
-      continue
+    if (quota === "auth") {
+      if (opts.apiKey) break // explicit key failed: no vault key to rotate to
+      if (key) {
+        // Bad credential: drop this key and retry with the next one (no IP change needed).
+        usedKeys.add(key.id)
+        last.keysTried = usedKeys.size
+        continue
+      }
+      break
     }
     // unavailable / unknown: rotating won't help; stop.
     break

@@ -12,7 +12,7 @@ export interface SourceDef {
   id: string
   label: string
   url: string
-  format: "ip-port" | "ip-port-auth" | "csv" | "json-array" | "json-object" | "txt-list"
+  format: "ip-port" | "ip-port-auth" | "csv" | "html-table" | "json-array" | "json-object" | "txt-list"
   headers?: Record<string, string>
   enabled?: boolean
 }
@@ -34,8 +34,8 @@ export const SOURCES: readonly SourceDef[] = [
   { id: "zloi-user", label: "zloi-user (GitHub)", url: "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt", format: "ip-port" },
   { id: "github-proxy-list-https", label: "ShiftyTR (GitHub)", url: "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/https.txt", format: "ip-port" },
   { id: "spys", label: "Spys.me", url: "https://spys.me/proxy.txt", format: "txt-list" },
-  { id: "free-proxy-list", label: "Free-Proxy List", url: "https://free-proxy-list.net/", format: "csv", headers: { "User-Agent": "Mozilla/5.0 (compatible; ulcode/1.0)" } },
-  { id: "proxy-list-download", label: "Proxy List Download", url: "https://www.proxy-list.download/api/v1/get?type=http", format: "csv" },
+  { id: "free-proxy-list", label: "Free-Proxy List", url: "https://free-proxy-list.net/", format: "html-table", headers: { "User-Agent": "Mozilla/5.0 (compatible; ulcode/1.0)" } },
+  { id: "proxy-list-download", label: "Proxy List Download", url: "https://www.proxy-list.download/api/v1/get?type=http", format: "ip-port" },
   { id: "geonode", label: "GeoNode", url: "https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc", format: "json-object" },
   { id: "openproxy-space", label: "OpenProxy Space", url: "https://openproxy.space/list/http", format: "json-array" },
 ]
@@ -66,7 +66,7 @@ interface ParsedProxy {
   password?: string
 }
 
-function parseLines(raw: string, source: string, withAuth: boolean): ParsedProxy[] {
+function parseLines(raw: string, withAuth: boolean): ParsedProxy[] {
   const out: ParsedProxy[] = []
   for (const line of raw.split(/\r?\n/)) {
     const t = line.trim()
@@ -74,7 +74,9 @@ function parseLines(raw: string, source: string, withAuth: boolean): ParsedProxy
     const parts = t.split(":")
     if (parts.length < 2) continue
     const ip = parts[0]
-    const port = Number(parts[1])
+    // Some sources append metadata after the port (`ip:port COUNTRY`), so take the leading
+    // integer token rather than Number() over the whole field.
+    const port = Number((parts[1] ?? "").trim().split(/\s+/)[0])
     if (!ip || !isIp(ip) || !isValidPort(port)) continue
     if (withAuth && parts.length >= 4) out.push({ ip, port, username: parts[2], password: parts[3] })
     else out.push({ ip, port })
@@ -82,7 +84,22 @@ function parseLines(raw: string, source: string, withAuth: boolean): ParsedProxy
   return out
 }
 
-function parseCsv(raw: string, source: string) {
+function parseHtmlTable(raw: string): ParsedProxy[] {
+  const out: ParsedProxy[] = []
+  const rows = raw.match(/<tr[\s\S]*?<\/tr>/gi) ?? []
+  for (const row of rows) {
+    const cells = [...row.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((m) =>
+      (m[1] ?? "").replace(/<[^>]+>/g, "").trim(),
+    )
+    if (cells.length < 2) continue
+    const ip = cells[0] ?? ""
+    const port = Number((cells[1] ?? "").trim())
+    if (isIp(ip) && isValidPort(port)) out.push({ ip, port })
+  }
+  return out
+}
+
+function parseCsv(raw: string) {
   const lines = raw.split(/\r?\n/).filter((l) => l.trim())
   if (lines.length === 0) return []
   const header = lines[0].toLowerCase().split(",").map((h) => h.trim())
@@ -105,7 +122,7 @@ function parseJsonArray(raw: string) {
     if (!Array.isArray(data)) return []
     const out: ParsedProxy[] = []
     for (const item of data) {
-      if (typeof item === "string") out.push(...parseLines(item, "", false))
+      if (typeof item === "string") out.push(...parseLines(item, false))
       else if (item && typeof item === "object") {
         const r = item as Record<string, unknown>
         const ip = String(r["ip"] ?? r["address"] ?? r["host"] ?? "").trim()
@@ -139,11 +156,13 @@ function parse(format: SourceDef["format"], raw: string): ParsedProxy[] {
   switch (format) {
     case "ip-port":
     case "txt-list":
-      return parseLines(raw, "", false)
+      return parseLines(raw, false)
     case "ip-port-auth":
-      return parseLines(raw, "", true)
+      return parseLines(raw, true)
     case "csv":
-      return parseCsv(raw, "")
+      return parseCsv(raw)
+    case "html-table":
+      return parseHtmlTable(raw)
     case "json-array":
       return parseJsonArray(raw)
     case "json-object":
@@ -178,11 +197,14 @@ export async function scrape(db: Database, selected?: string[]): Promise<ScrapeO
         perSource[source.id] = entries.length
         discovered += entries.length
         for (const e of entries) {
-          const key = `${e.ip}:${e.port}`
+          const key = `${source.id}|${e.ip}:${e.port}`
           if (seen.has(key)) continue
           seen.add(key)
+          const existing = db
+            .query("SELECT 1 AS n FROM proxies WHERE ip = ? AND port = ? AND source = ?")
+            .get(e.ip, e.port, source.id) as { n: number } | null
           upsertProxy(db, { ip: e.ip, port: e.port, source: source.id, username: e.username, password: e.password })
-          inserted++
+          if (!existing) inserted++
         }
       } catch (err) {
         errors.push(`${source.id}: ${err instanceof Error ? err.message : String(err)}`)

@@ -42,6 +42,8 @@ export function modelRoutes(db: Database): Hono {
       okCount: result.ok,
       limited: result.limited,
       unavailable: result.unavailable,
+      auth: result.auth,
+      unknown: result.unknown,
       summary: summary(db),
     })
   })

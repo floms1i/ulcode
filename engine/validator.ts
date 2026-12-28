@@ -3,7 +3,7 @@
  * dispatching every probe through the Docker egress layer with that proxy attached.
  * Survivors are flagged alive in SQLite and ranked fastest-first for the rotator.
  */
-import { egressRaw } from "./egress-client.ts"
+import { egressRaw, EgressWorkerError } from "./egress-client.ts"
 import { listProxies, listProxiesToValidate, markProxy, type ProxyRow } from "../db.ts"
 import type { Database } from "bun:sqlite"
 
@@ -40,7 +40,8 @@ async function probe(p: ProxyRow): Promise<number | null> {
     await res.body?.cancel().catch(() => {})
     if (res.status !== 200) return null
     return Date.now() - started
-  } catch {
+  } catch (err) {
+    if (err instanceof EgressWorkerError) throw err
     return null
   }
 }
@@ -58,9 +59,11 @@ export async function validateAll(
   let validated = 0
   let dead = 0
   let cursor = 0
+  let workerError: Error | null = null
 
   const workers = Array.from({ length: Math.min(CONCURRENCY, candidates.length) }, async () => {
     while (cursor < candidates.length) {
+      if (workerError) return
       const index = cursor++
       const p = candidates[index]
       if (p === undefined) continue
@@ -73,13 +76,19 @@ export async function validateAll(
           markProxy(db, p.id, false, null)
           dead++
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof EgressWorkerError) {
+          // Worker auth/config failure is not a proxy failure: abort without marking dead.
+          workerError = err
+          return
+        }
         markProxy(db, p.id, false, null)
         dead++
       }
     }
   })
   await Promise.all(workers)
+  if (workerError) throw new Error(`egress worker error: ${(workerError as Error).message}`)
 
   const alive = listProxies(db, true, 1)
   return { validated, dead, fastest: alive[0] ?? null }

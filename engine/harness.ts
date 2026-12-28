@@ -133,8 +133,8 @@ export function mintSessionId(): string {
   }
   lastMs = now
   counter = (counter + 1) & 0xfff
-  const raw = BigInt(now) * 0x1000n + BigInt(counter)
-  const inverted = ~raw
+  const raw = (BigInt(now) * 0x1000n + BigInt(counter)) & 0xffffffffffn
+  const inverted = (~raw) & 0xffffffffffn
   let hex = ""
   for (let i = 0; i < 6; i++) {
     hex += Number((inverted >> BigInt(40 - 8 * i)) & 0xffn)

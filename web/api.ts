@@ -183,7 +183,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ onlyAlive }),
     }),
-  listProxies: (alive = true) => req<{ ok: boolean; proxies: ProxyRow[] }>(`/api/ip/list?alive=${alive ? 1 : 0}`),
+  // includeDead=true requests alive=0 (server returns the whole pool, dead rows included).
+  listProxies: (includeDead = false) =>
+    req<{ ok: boolean; proxies: ProxyRow[] }>(`/api/ip/list?alive=${includeDead ? 0 : 1}`),
   rotate: () => req<{ ok: boolean; message: string; proxy: ProxyRow | null }>("/api/ip/rotate", { method: "POST" }),
   direct: () => req<{ ok: boolean }>("/api/ip/direct", { method: "POST" }),
   egressIp: () => req<{ ok: boolean; ip: string | null }>("/api/ip/egress"),

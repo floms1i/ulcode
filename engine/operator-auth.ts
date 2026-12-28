@@ -6,11 +6,17 @@
  * password. Every other dashboard API requires a valid session token. Sessions are opaque
  * 32-byte random tokens in SQLite with a 12h expiry (sliding on activity).
  */
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto"
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto"
 import type { Database } from "bun:sqlite"
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000
+export const SESSION_TTL_MS = 12 * 60 * 60 * 1000
+export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000
 const DEFAULT_PASSWORD = "123456"
+
+/** Sessions are stored hashed (SHA-256), never as the raw bearer token. */
+function hashSession(token: string): string {
+  return createHash("sha256").update(token).digest("hex")
+}
 
 /** scrypt hash of salt+password, base64. */
 function hashPassword(password: string, salt: string): string {
@@ -50,30 +56,52 @@ export function login(db: Database, password: string): AuthResult {
   // Issue the session regardless of must_change: the change-password screen needs it too.
   const token = randomBytes(32).toString("base64url")
   const now = Date.now()
-  db.query(`INSERT INTO operator_sessions (token, created_at, expires_at) VALUES (?, ?, ?)`).run(token, now, now + SESSION_TTL_MS)
+  db.query(`INSERT INTO operator_sessions (token, created_at, expires_at) VALUES (?, ?, ?)`).run(
+    hashSession(token),
+    now,
+    now + SESSION_TTL_MS,
+  )
   // Housekeeping: drop expired sessions.
   db.query(`DELETE FROM operator_sessions WHERE expires_at < ?`).run(now)
   return { ok: true, session: token, mustChange: row.must_change === 1 }
 }
 
-/** Validate a session token, sliding its expiry forward. Returns true when valid. */
-export function checkSession(db: Database, token: string | undefined | null): boolean {
-  if (!token) return false
-  const row = db.query(`SELECT expires_at FROM operator_sessions WHERE token = ?`).get(token) as
+export interface SessionVerdict {
+  valid: boolean
+  /** True when the sliding expiry was actually extended (caller should re-issue the cookie). */
+  renewed: boolean
+}
+
+/**
+ * Validate a session token and slide its expiry forward. The DB is only written when the
+ * remaining TTL drops below half the window, avoiding a write on every API request.
+ */
+export function verifySession(db: Database, token: string | undefined | null): SessionVerdict {
+  if (!token) return { valid: false, renewed: false }
+  const hashed = hashSession(token)
+  const row = db.query(`SELECT expires_at FROM operator_sessions WHERE token = ?`).get(hashed) as
     | { expires_at: number }
     | undefined
-  if (!row) return false
+  if (!row) return { valid: false, renewed: false }
   const now = Date.now()
   if (row.expires_at < now) {
-    db.query(`DELETE FROM operator_sessions WHERE token = ?`).run(token)
-    return false
+    db.query(`DELETE FROM operator_sessions WHERE token = ?`).run(hashed)
+    return { valid: false, renewed: false }
   }
-  db.query(`UPDATE operator_sessions SET expires_at = ? WHERE token = ?`).run(now + SESSION_TTL_MS, token)
-  return true
+  if (row.expires_at - now < SESSION_TTL_MS / 2) {
+    db.query(`UPDATE operator_sessions SET expires_at = ? WHERE token = ?`).run(now + SESSION_TTL_MS, hashed)
+    return { valid: true, renewed: true }
+  }
+  return { valid: true, renewed: false }
+}
+
+/** Validate a session token, sliding its expiry forward. Returns true when valid. */
+export function checkSession(db: Database, token: string | undefined | null): boolean {
+  return verifySession(db, token).valid
 }
 
 export function logout(db: Database, token: string | undefined | null): void {
-  if (token) db.query(`DELETE FROM operator_sessions WHERE token = ?`).run(token)
+  if (token) db.query(`DELETE FROM operator_sessions WHERE token = ?`).run(hashSession(token))
 }
 
 /**
@@ -101,7 +129,7 @@ export function changePassword(
   )
   // Invalidate every other existing session: a password change logs out stale tokens while
   // keeping the active session that performed the change.
-  if (keepToken) db.query(`DELETE FROM operator_sessions WHERE token != ?`).run(keepToken)
+  if (keepToken) db.query(`DELETE FROM operator_sessions WHERE token != ?`).run(hashSession(keepToken))
   else db.query(`DELETE FROM operator_sessions`).run()
   return { ok: true }
 }

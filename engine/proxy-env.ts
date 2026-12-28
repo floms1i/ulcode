@@ -4,22 +4,23 @@
  * own fetch when configured) follows the rotated exit from here.
  */
 
-const KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] as const
+// Tracked in-process instead of mutating process.env: Bun's global fetch honours
+// HTTP_PROXY/HTTPS_PROXY, so writing them would hijack internal fetches (egress worker,
+// localhost requests) and route them through the rotated exit. Callers that need the live
+// exit pass it explicitly (proxy option) or read currentProxyEnv().
+let current: string | null = null
 
-/** Point every proxy env var at `target`, making it the live egress for env-aware clients. */
+/** Point the live exit target at `target`. */
 export function applyProxyEnv(target: string): void {
-  if (typeof process === "undefined" || !process.env) return
-  for (const k of KEYS) process.env[k] = target
+  current = target
 }
 
-/** Remove every proxy env var, returning the process to a direct exit. */
+/** Clear the live exit target, returning the process to a direct exit. */
 export function clearProxyEnv(): void {
-  if (typeof process === "undefined" || !process.env) return
-  for (const k of KEYS) delete process.env[k]
+  current = null
 }
 
 /** The proxy target currently in effect, if any. */
 export function currentProxyEnv(): string | null {
-  if (typeof process === "undefined" || !process.env) return null
-  return process.env["HTTPS_PROXY"] ?? process.env["HTTP_PROXY"] ?? process.env["ALL_PROXY"] ?? null
+  return current
 }

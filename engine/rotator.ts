@@ -70,7 +70,7 @@ export function pickNext(db: Database, excludeHosts?: Set<string>): ProxyRow | n
     if (untried.length > 0) return untried.find((p) => !isQuotaStamped(p)) ?? untried[0] ?? null
     return null
   }
-  return pickFrom(warp) ?? pickFrom(vpn) ?? pickFrom(publicPool) ?? alive[0] ?? null
+  return pickFrom(warp) ?? pickFrom(vpn) ?? pickFrom(publicPool) ?? null
 }
 
 /** Apply a proxy as the live exit: env vars + persisted rotation state. */
@@ -147,5 +147,6 @@ function proxyUrlOf(p: ProxyRow): string {
       : p.username
         ? `${encodeURIComponent(p.username)}@`
         : ""
-  return `http://${auth}${p.ip}:${p.port}`
+  const scheme = p.protocol === "socks5" || p.protocol === "socks4" ? p.protocol : "http"
+  return `${scheme}://${auth}${p.ip}:${p.port}`
 }

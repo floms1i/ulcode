@@ -17,32 +17,43 @@
  * `protocol = 'gluetun'`, `ip = <container name>`, `port = 28888`. The rotator treats it
  * like any other exit, and the egress worker resolves the container name over Docker DNS.
  */
-import { spawnSync } from "node:child_process"
 import { existsSync, readdirSync } from "node:fs"
 import { isIP } from "node:net"
 import { join } from "node:path"
 import { burnExitIp, cachedConfigExit, isExitIpBurned, listProxies, markProxy, rememberConfigExit, upsertProxy, type ProxyRow } from "../db.ts"
 import { applyExit, exitIdentity, rotate } from "./rotator.ts"
-import { GATEWAY_CHAT } from "./models.ts"
+import { GATEWAY_CHAT, probeModelId } from "./models.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
 import { AUTO_OVPN_DIR, replenishOvpnConfigs } from "./vpn-gate.ts"
-import { egressAuthHeaders } from "./egress-client.ts"
+import { egressAuthHeaders, EgressWorkerError } from "./egress-client.ts"
 import { projectPath } from "../paths.ts"
+import { docker, inspectContainers } from "./docker.ts"
 import type { Database } from "bun:sqlite"
 
 /** Directory holding verified `.ovpn` configs (project-local `ovpn/` by default). */
-const OVPN_DIR = projectPath("ULCODE_OVPN_DIR", "ovpn")
+function ovpnDirPath(): string {
+  return projectPath("ULCODE_OVPN_DIR", "ovpn")
+}
 /** Docker network shared with the egress worker — container names resolve over DNS. */
-const DOCKER_NETWORK = process.env["ULCODE_DOCKER_NETWORK"] ?? "ulcode_ulcode-net"
-const GLUETUN_IMAGE = process.env["ULCODE_GLUETUN_IMAGE"] ?? "qmcgaw/gluetun:latest"
+function dockerNetwork(): string {
+  return process.env["ULCODE_DOCKER_NETWORK"] ?? "ulcode_ulcode-net"
+}
+function gluetunImage(): string {
+  return process.env["ULCODE_GLUETUN_IMAGE"] ?? "qmcgaw/gluetun:latest"
+}
 /** Internal gluetun HTTP proxy port (same inside every container). */
 const GLUETUN_PORT = 28888
 /** Container name prefix; the suffix is the slot number (ulcode-vpn-1 …). */
 const NAME_PREFIX = "ulcode-vpn-"
 /** How many tunnels may run at once (one per fresh exit IP). */
-export const MAX_SLOTS = Number(process.env["ULCODE_VPN_SLOTS"] ?? 4)
+export function maxSlots(): number {
+  return Math.max(1, Math.floor(Number(process.env["ULCODE_VPN_SLOTS"] ?? 4) || 4))
+}
+export const MAX_SLOTS = 4
 /** Public egress check URL used to read the exit IP once the tunnel is up. */
-const IP_CHECK_URL = process.env["ULCODE_IP_CHECK"] ?? "https://api.ipify.org"
+function ipCheckUrl(): string {
+  return process.env["ULCODE_IP_CHECK"] ?? "https://api.ipify.org"
+}
 const CONNECT_TIMEOUT_MS = 30_000
 
 export interface VpnSlot {
@@ -59,9 +70,8 @@ function log(msg: string): void {
   console.log(`[ulcode] vpn: ${msg}`)
 }
 
-function docker(args: string[], timeoutMs = 30_000): { ok: boolean; out: string; err: string } {
-  const r = spawnSync("docker", args, { encoding: "utf8", timeout: timeoutMs })
-  return { ok: r.status === 0, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() }
+function vpnPoolEnabled(): boolean {
+  return (process.env["ULCODE_VPN_POOL"] ?? "1") !== "0"
 }
 
 /** Container name for a slot number. */
@@ -73,7 +83,7 @@ export function slotName(slot: number): string {
 export function listOvpnConfigs(): string[] {
   // Auto-replenished VPN Gate configs come first: they are the freshest servers, while the
   // static pool's exit IPs are the ones most likely to be burned already.
-  const dirs = [AUTO_OVPN_DIR, OVPN_DIR]
+  const dirs = [AUTO_OVPN_DIR, ovpnDirPath()]
   const out: string[] = []
   for (const dir of dirs) {
     if (!existsSync(dir)) continue
@@ -82,25 +92,11 @@ export function listOvpnConfigs(): string[] {
   return out
 }
 
-/** True when a container exists and is running. */
-function containerRunning(name: string): boolean {
-  const r = docker(["inspect", "-f", "{{.State.Running}}", name], 10_000)
-  return r.ok && r.out === "true"
-}
-
-/**
- * True when a container's tunnel is actually up. Gluetun reports `healthy` only after the
- * VPN tunnel answers, so a container that is up but stuck on AUTH_FAILED is `unhealthy`.
- */
-function containerHealthy(name: string): boolean {
-  const r = docker(["inspect", "-f", "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", name], 10_000)
-  if (!r.ok) return false
-  return r.out === "healthy" || r.out === "none"
-}
-
-/** A slot is usable only when its container runs and its tunnel is healthy. */
-function containerUsable(name: string): boolean {
-  return containerRunning(name) && containerHealthy(name)
+/** A slot is usable only when its container runs and its tunnel reports healthy (a missing
+ * healthcheck is NOT treated as healthy — gluetun without one could be a dead tunnel). */
+async function containerUsable(name: string): Promise<boolean> {
+  const state = (await inspectContainers([name])).get(name)
+  return state?.running === true && state.health === "healthy"
 }
 
 /** Read the exit IP through a running container's HTTP proxy, via the egress worker. */
@@ -111,7 +107,7 @@ export async function probeExitIp(container: string): Promise<string | null> {
       method: "POST",
       headers: egressAuthHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
-        url: IP_CHECK_URL,
+        url: ipCheckUrl(),
         method: "GET",
         proxy: `http://${container}:${GLUETUN_PORT}`,
         timeoutMs: 8_000,
@@ -119,10 +115,24 @@ export async function probeExitIp(container: string): Promise<string | null> {
       }),
       signal: AbortSignal.timeout(15_000),
     })
-    if (!res.ok) return null
+    if (res.headers.get("x-ulcode-egress-error") === "1") {
+      const text = await res.text().catch(() => "")
+      let msg = `worker HTTP ${res.status}`
+      try {
+        msg = (JSON.parse(text) as { error?: string }).error ?? msg
+      } catch {
+        /* keep status */
+      }
+      throw new EgressWorkerError(msg, res.status)
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return null
+    }
     const text = (await res.text()).trim()
     return isIP(text) !== 0 ? text : null
-  } catch {
+  } catch (err) {
+    if (err instanceof EgressWorkerError) throw err
     return null
   }
 }
@@ -199,14 +209,14 @@ async function startSlotWithConfig(slot: number, config: string): Promise<VpnSlo
     state.message = `config not found: ${config}`
     return state
   }
-  docker(["rm", "-f", container], 20_000)
-  const create = docker(
+  await docker(["rm", "-f", container], 20_000)
+  const create = await docker(
     [
       "create",
       "--name",
       container,
       "--network",
-      DOCKER_NETWORK,
+      dockerNetwork(),
       "--cap-add",
       "NET_ADMIN",
       "--device",
@@ -235,7 +245,7 @@ async function startSlotWithConfig(slot: number, config: string): Promise<VpnSlo
       "LOG_LEVEL=error",
       "--restart",
       "no",
-      GLUETUN_IMAGE,
+      gluetunImage(),
     ],
     30_000,
   )
@@ -246,32 +256,44 @@ async function startSlotWithConfig(slot: number, config: string): Promise<VpnSlo
   }
   // Copy the config into the container instead of bind-mounting an app-local path: the app
   // may itself run in Docker, where its filesystem paths differ from the host's.
-  const cp = docker(["cp", config, `${container}:/gluetun/custom.conf`], 30_000)
+  const cp = await docker(["cp", config, `${container}:/gluetun/custom.conf`], 30_000)
   if (!cp.ok) {
     state.status = "error"
     state.message = cp.err.slice(0, 240) || "docker cp failed: /gluetun/custom.conf"
-    docker(["rm", "-f", container], 20_000)
+    await docker(["rm", "-f", container], 20_000)
     return state
   }
-  const run = docker(["start", container], 30_000)
+  const run = await docker(["start", container], 30_000)
   if (!run.ok) {
     state.status = "error"
     state.message = run.err.slice(0, 240) || "docker start failed"
-    docker(["rm", "-f", container], 20_000)
+    await docker(["rm", "-f", container], 20_000)
     return state
   }
 
   const deadline = Date.now() + CONNECT_TIMEOUT_MS
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 1_000))
-    if (!containerRunning(container)) {
-      const logs = docker(["logs", "--tail", "8", container], 10_000)
+    const stateNow = (await inspectContainers([container])).get(container)
+    if (stateNow?.running !== true) {
+      const logs = await docker(["logs", "--tail", "8", container], 10_000)
       state.status = "error"
       state.message = `container exited: ${(logs.err || logs.out).slice(0, 240)}`
-      docker(["rm", "-f", container], 20_000)
+      await docker(["rm", "-f", container], 20_000)
       return state
     }
-    const ip = await probeExitIp(container)
+    let ip: string | null = null
+    try {
+      ip = await probeExitIp(container)
+    } catch (err) {
+      if (err instanceof EgressWorkerError) {
+        state.status = "error"
+        state.message = `egress worker error: ${err.message}`
+        await docker(["rm", "-f", container], 20_000)
+        return state
+      }
+      throw err
+    }
     if (ip) {
       state.exitIp = ip
       state.status = "running"
@@ -281,17 +303,17 @@ async function startSlotWithConfig(slot: number, config: string): Promise<VpnSlo
     }
     // VPN Gate servers intermittently answer AUTH_FAILED when overloaded (the container stays
     // up with the tunnel down). Bail out early so the caller can retry the same config.
-    const tail = docker(["logs", "--tail", "4", container], 10_000)
+    const tail = await docker(["logs", "--tail", "4", container], 10_000)
     if (/AUTH_FAILED/.test(tail.err + tail.out)) {
       state.status = "error"
       state.message = "AUTH_FAILED (server overloaded)"
-      docker(["rm", "-f", container], 20_000)
+      await docker(["rm", "-f", container], 20_000)
       return state
     }
   }
   state.status = "error"
   state.message = "timeout waiting for tunnel"
-  docker(["rm", "-f", container], 20_000)
+  await docker(["rm", "-f", container], 20_000)
   return state
 }
 /**
@@ -299,11 +321,12 @@ async function startSlotWithConfig(slot: number, config: string): Promise<VpnSlo
  * a burned IP answers 429 FreeUsageLimitError. This is the "check the new route on a
  * disposable session" step: a tunnel is not trusted until the gateway answers it.
  */
-export async function probeExitChat(container: string): Promise<{ status: number; retryAfter: number | null }> {
+export async function probeExitChat(container: string, db?: Database): Promise<{ status: number; retryAfter: number | null; error?: string }> {
   const egressUrl = process.env["ULCODE_EGRESS_URL"] ?? "http://localhost:28090"
+  const model = db ? probeModelId(db) : (process.env["ULCODE_PROBE_MODEL"] ?? "big-pickle")
   const body = JSON.stringify(
     dressRequestBody({
-      model: "big-pickle",
+      model,
       messages: [{ role: "user", content: "Reply with exactly one word: pong" }],
       max_tokens: 8,
     }),
@@ -324,6 +347,10 @@ export async function probeExitChat(container: string): Promise<{ status: number
       }),
       signal: AbortSignal.timeout(35_000),
     })
+    if (res.headers.get("x-ulcode-egress-error") === "1") {
+      const text = (await res.text().catch(() => "")).slice(0, 160)
+      return { status: 0, retryAfter: null, error: `egress worker error: ${text}` }
+    }
     const ra = Number(res.headers.get("retry-after"))
     await res.body?.cancel().catch(() => {})
     return { status: res.status, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null }
@@ -354,7 +381,7 @@ async function startFreshSlotUnlocked(
   // for the slot lock — reuse that tunnel instead of restarting it again.
   if (opts.avoidExitIp) {
     const slotRow = readSlotRow(db, slot)
-    if (slotRow?.exit_ip && slotRow.exit_ip !== opts.avoidExitIp && containerUsable(slotName(slot))) {
+    if (slotRow?.exit_ip && slotRow.exit_ip !== opts.avoidExitIp && (await containerUsable(slotName(slot)))) {
       return {
         slot,
         container: slotName(slot),
@@ -368,8 +395,8 @@ async function startFreshSlotUnlocked(
 
   const exhausted = quotaExhaustedExitIps(db)
   const skip = new Set(opts.skipConfigs ?? [])
-  const cleanup = () => {
-    docker(["rm", "-f", slotName(slot)], 20_000)
+  const cleanup = async () => {
+    await docker(["rm", "-f", slotName(slot)], 20_000)
     db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(slotName(slot), GLUETUN_PORT)
     db.query("UPDATE vpn_slots SET exit_ip = NULL, updated_at = datetime('now') WHERE slot = ?").run(slot)
   }
@@ -433,12 +460,12 @@ async function startFreshSlotUnlocked(
     if (exhausted.has(last.exitIp) || isExitIpBurned(db, last.exitIp)) {
       log(`slot ${slot}: exit ${last.exitIp} already burned — trying next config`)
       last = { ...errorState(`exit ${last.exitIp} is quota-exhausted`, last.exitIp) }
-      cleanup()
+      await cleanup()
       continue
     }
 
     // The route is only trusted once the gateway answers it (disposable-session probe).
-    const probe = await probeExitChat(slotName(slot))
+    const probe = await probeExitChat(slotName(slot), db)
     if (probe.status === 200) {
       registerSlot(db, slot, picked, last.exitIp)
       log(`slot ${slot}: exit ${last.exitIp} verified (chat probe 200)`)
@@ -452,36 +479,40 @@ async function startFreshSlotUnlocked(
       last = errorState(`chat probe failed (HTTP ${probe.status})`, last.exitIp)
       log(`slot ${slot}: exit ${last.exitIp} chat probe failed (HTTP ${probe.status})`)
     }
-    cleanup()
+    await cleanup()
   }
 
   return last
 }
 
 /** Stop and remove a slot's container, and drop it from the alive pool. */
-export function stopSlot(db: Database, slot: number): void {
+export async function stopSlot(db: Database, slot: number): Promise<void> {
   const container = slotName(slot)
-  docker(["rm", "-f", container], 20_000)
+  await docker(["rm", "-f", container], 20_000)
   db.query("UPDATE proxies SET alive = 0 WHERE ip = ? AND port = ?").run(container, GLUETUN_PORT)
   db.query("UPDATE vpn_slots SET exit_ip = NULL, updated_at = datetime('now') WHERE slot = ?").run(slot)
 }
 
-/** Snapshot of every slot: running containers first, then configured-but-stopped ones. */
-export function slotStatus(db: Database): VpnSlot[] {
+/** Snapshot of every slot (batched async docker inspect; no per-slot sync calls). */
+export async function slotStatus(db: Database): Promise<VpnSlot[]> {
+  const names = Array.from({ length: maxSlots() }, (_, idx) => slotName(idx + 1))
+  const states = await inspectContainers(names)
   const out: VpnSlot[] = []
-  for (let i = 1; i <= MAX_SLOTS; i++) {
+  for (let i = 1; i <= maxSlots(); i++) {
     const container = slotName(i)
-    const usable = containerUsable(container)
+    const st = states.get(container)
+    const running = st?.running === true
+    const usable = running && st?.health === "healthy"
     const slotRow = readSlotRow(db, i)
     out.push({
       slot: i,
       container,
       config: slotRow?.config ?? "",
       exitIp: slotRow?.exit_ip ?? null,
-      status: usable ? "running" : containerRunning(container) ? "error" : "stopped",
+      status: usable ? "running" : running ? "error" : "stopped",
       message: usable
         ? `proxy http://${container}:${GLUETUN_PORT}`
-        : containerRunning(container)
+        : running
           ? "tunnel unhealthy (AUTH_FAILED / connecting)"
           : null,
     })
@@ -524,11 +555,12 @@ export async function ensureTunnels(db: Database, count = 2): Promise<VpnSlot[]>
     if (configs.length === 0) return []
     const running: VpnSlot[] = []
     const usedConfigs = new Set<string>()
-    for (let i = 1; i <= MAX_SLOTS; i++) {
+    for (let i = 1; i <= maxSlots(); i++) {
       const container = slotName(i)
-      if (!containerUsable(container)) continue
+      if (!(await containerUsable(container))) continue
       const slotRow = readSlotRow(db, i)
-      const config = slotRow?.config ?? configs[(i - 1) % configs.length] ?? ""
+      // Never fabricate/overwrite a running slot's config when its DB row is missing.
+      const config = slotRow?.config ?? ""
       if (config) usedConfigs.add(config)
       const row = db.query("SELECT * FROM proxies WHERE ip = ? AND port = ?").get(container, GLUETUN_PORT) as ProxyRow | null
       if (!row) registerSlot(db, i, config, slotRow?.exit_ip ?? null)
@@ -543,8 +575,8 @@ export async function ensureTunnels(db: Database, count = 2): Promise<VpnSlot[]>
       })
     }
     if (running.length >= count) return running
-    for (let i = 1; i <= MAX_SLOTS && running.length < count; i++) {
-      if (containerUsable(slotName(i))) continue
+    for (let i = 1; i <= maxSlots() && running.length < count; i++) {
+      if (await containerUsable(slotName(i))) continue
       const s = await startFreshSlot(db, i, { skipConfigs: usedConfigs })
       if (s.status === "running") {
         running.push(s)
@@ -560,9 +592,9 @@ export async function ensureTunnels(db: Database, count = 2): Promise<VpnSlot[]>
   }
 }
 
-/** Stop every tunnel container managed by ulcode. */
-export function stopAllTunnels(db: Database): void {
-  for (let i = 1; i <= MAX_SLOTS; i++) stopSlot(db, i)
+/** Stop every tunnel container managed by ulcode (in parallel). */
+export async function stopAllTunnels(db: Database): Promise<void> {
+  await Promise.all(Array.from({ length: maxSlots() }, (_, idx) => stopSlot(db, idx + 1)))
   db.query("UPDATE proxies SET alive = 0 WHERE source = 'vpn-ovpn'").run()
 }
 
@@ -574,9 +606,9 @@ export function stopAllTunnels(db: Database): void {
 export async function refreshBurnedTunnels(db: Database): Promise<VpnSlot[]> {
   const now = Date.now()
   const refreshed: VpnSlot[] = []
-  for (let i = 1; i <= MAX_SLOTS; i++) {
+  for (let i = 1; i <= maxSlots(); i++) {
     const container = slotName(i)
-    if (!containerUsable(container)) continue
+    if (!(await containerUsable(container))) continue
     const slotRow = readSlotRow(db, i)
     const exitIp = slotRow?.exit_ip ?? null
     const row = db.query("SELECT * FROM proxies WHERE ip = ? AND port = ?").get(container, GLUETUN_PORT) as ProxyRow | null
@@ -600,10 +632,18 @@ function slotOf(container: string): number {
 export function pickVpnExit(db: Database, exclude?: Set<string>, freshOnly = false): ProxyRow | null {
   const now = Date.now()
   const vpn = listProxies(db, true, 500).filter((p) => p.source === "vpn-ovpn")
+  if (vpn.length === 0) return null
+  const slotExits = new Map<number, string | null>()
+  for (const r of db.query("SELECT slot, exit_ip FROM vpn_slots").all() as { slot: number; exit_ip: string | null }[]) {
+    slotExits.set(r.slot, r.exit_ip)
+  }
+  const burned = new Set(
+    (db.query("SELECT ip FROM burned_ips WHERE until > ?").all(now) as { ip: string }[]).map((r) => r.ip),
+  )
   const isFresh = (p: ProxyRow) => {
     if (p.quota_until !== null && p.quota_until > now) return false
-    const slotRow = db.query("SELECT exit_ip FROM vpn_slots WHERE slot = ?").get(slotOf(p.ip)) as { exit_ip: string | null } | null
-    if (slotRow?.exit_ip && isExitIpBurned(db, slotRow.exit_ip)) return false
+    const exitIp = slotExits.get(slotOf(p.ip)) ?? null
+    if (exitIp && burned.has(exitIp)) return false
     return true
   }
   const usable = freshOnly ? vpn.filter(isFresh) : vpn
@@ -636,6 +676,11 @@ export async function rotateExit(
   db: Database,
   exclude: Set<string>,
 ): Promise<{ ok: boolean; proxy: ProxyRow | null; message: string }> {
+  if (!vpnPoolEnabled()) {
+    // Pool disabled: never start/roll VPN containers on-demand; fall back to public proxies.
+    const r = rotate(db, exclude)
+    return { ok: r.ok, proxy: r.proxy, message: r.message }
+  }
   // 1. A running VPN tunnel whose bucket is still fresh.
   const fresh = pickVpnExit(db, exclude, true)
   if (fresh) {
@@ -698,10 +743,10 @@ export async function rotateTunnel(
   if (configs.length === 0) return null
   // Which configs are in use by the other alive slots?
   const used = new Set<string>()
-  for (let i = 1; i <= MAX_SLOTS; i++) {
+  for (let i = 1; i <= maxSlots(); i++) {
     if (slotName(i) === current?.ip) continue
     const row = readSlotRow(db, i)
-    if (row && containerUsable(slotName(i))) used.add(row.config)
+    if (row && (await containerUsable(slotName(i)))) used.add(row.config)
   }
   let slot = opts.slot ?? 1
   if (current) {
@@ -716,5 +761,5 @@ export async function rotateTunnel(
 
 /** Ensure the ovpn directory exists; used by the route to surface a helpful error. */
 export function ovpnDir(): string {
-  return OVPN_DIR
+  return ovpnDirPath()
 }

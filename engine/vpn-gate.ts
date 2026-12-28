@@ -11,10 +11,12 @@
  * The configs are never trusted blindly: `vpn-pool.ts` starts each in a gluetun container,
  * reads the observed exit IP, chat-probes it, and only then registers it in the pool.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { basename, join, resolve, sep } from "node:path"
 import { egress } from "./egress-client.ts"
 import { projectPath } from "../paths.ts"
+import { cachedConfigExit, isExitIpBurned } from "../db.ts"
 import type { Database } from "bun:sqlite"
 
 /** VPN Gate's plain-text server list (CSV with base64-encoded OpenVPN configs). */
@@ -144,14 +146,62 @@ function safeFilePart(value: string, fallback: string, max = 48): string {
   return cleaned || fallback
 }
 
-/** Stable, path-safe file name for a VPN Gate server, carrying its remote endpoint. */
+/** Stable, path-safe file name for a VPN Gate server, carrying its remote endpoint and a
+ * hash of the full identity so truncated host/remote tokens cannot collide and overwrite. */
 function fileNameFor(s: VpnGateServer): string {
   const country = safeFilePart(s.countryCode, "XX", 8).toUpperCase()
   const host = safeFilePart(s.hostname, "host", 40)
   const remote = safeFilePart(s.remoteHost, "remote", 48)
   const port = Number.isFinite(s.remotePort) && s.remotePort > 0 ? Math.floor(s.remotePort) : 0
   const proto = safeFilePart(s.proto, "udp", 12).toLowerCase()
-  return `vg_${country}_${host}_${remote}_${port}_${proto}.ovpn`
+  const digest = createHash("sha256")
+    .update(`${s.hostname}|${s.ip}|${s.remoteHost}|${s.remotePort}`)
+    .digest("hex")
+    .slice(0, 12)
+  return `vg_${country}_${host}_${remote}_${port}_${proto}_${digest}.ovpn`
+}
+
+/** Keep the auto-config directory bounded: remove configs whose cached exit is burned, then
+ * the oldest files so at most `maxKeep` remain (leaving room for `reserve` new writes). */
+function pruneAutoConfigs(db: Database, reserve: number): void {
+  if (!existsSync(AUTO_OVPN_DIR)) return
+  const maxKeep = Math.max(1, Math.floor(Number(process.env["ULCODE_OVPN_AUTO_MAX"] ?? 200) || 200))
+  const entries = readdirSync(AUTO_OVPN_DIR)
+    .filter((f) => f.endsWith(".ovpn"))
+    .map((f) => {
+      const full = join(AUTO_OVPN_DIR, f)
+      let mtime = 0
+      try {
+        mtime = statSync(full).mtimeMs
+      } catch {
+        /* ignore */
+      }
+      return { full, mtime }
+    })
+  const kept: typeof entries = []
+  for (const e of entries) {
+    const cached = cachedConfigExit(db, e.full)
+    if (cached && isExitIpBurned(db, cached)) {
+      try {
+        unlinkSync(e.full)
+      } catch {
+        /* ignore */
+      }
+      continue
+    }
+    kept.push(e)
+  }
+  const target = Math.max(0, maxKeep - reserve)
+  if (kept.length > target) {
+    kept.sort((a, b) => a.mtime - b.mtime)
+    for (const e of kept.slice(0, kept.length - target)) {
+      try {
+        unlinkSync(e.full)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 /**
@@ -176,7 +226,7 @@ export interface ReplenishOutcome {
  * ordered by ping/score so the fastest fresh exits are added first.
  */
 export async function replenishOvpnConfigs(
-  _db: Database,
+  db: Database,
   opts: { maxNew?: number; userDir?: string } = {},
 ): Promise<ReplenishOutcome> {
   const maxNew = opts.maxNew ?? DEFAULT_MAX_NEW
@@ -187,6 +237,7 @@ export async function replenishOvpnConfigs(
     if (servers.length === 0) return { fetched: 0, written: 0, skipped: 0, error: "no VPN Gate servers parsed" }
 
     mkdirSync(AUTO_OVPN_DIR, { recursive: true })
+    pruneAutoConfigs(db, maxNew)
     const known = existingRemotes([AUTO_OVPN_DIR, STATIC_OVPN_DIR, ...(opts.userDir ? [opts.userDir] : [])])
     const rank = (s: VpnGateServer) => {
       const idx = PREFERRED_COUNTRIES.indexOf(s.countryCode)
@@ -246,7 +297,3 @@ export function autoConfigCount(): number {
   return readdirSync(AUTO_OVPN_DIR).filter((f) => f.endsWith(".ovpn")).length
 }
 
-/** Basename helper re-exported for callers that log config names. */
-export function configName(path: string): string {
-  return basename(path)
-}

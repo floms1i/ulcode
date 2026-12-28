@@ -26,6 +26,8 @@ export default function ExitsPage({ warp, vpn, onChanged }: Props) {
   }
   useEffect(() => {
     load()
+    const t = setInterval(load, 6000)
+    return () => clearInterval(t)
   }, [showDead])
 
   async function run(key: string, fn: () => Promise<unknown>, okMsg: string) {

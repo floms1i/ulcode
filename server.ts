@@ -9,12 +9,13 @@ import { Hono, type Context } from "hono"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { getCookie, setCookie } from "hono/cookie"
+import { bodyLimit } from "hono/body-limit"
 import { openDb } from "./db.ts"
 import { syncFromGateway } from "./engine/models.ts"
 import { startAutoPilot } from "./engine/autopilot.ts"
 import { ensureTunnels, listOvpnConfigs } from "./engine/vpn-pool.ts"
 import { ensureWarpTunnels } from "./engine/warp-pool.ts"
-import { ensureOperator, login, logout, checkSession, changePassword, mustChangePassword, guardCheck, guardFail, guardClear, guardSnapshot } from "./engine/operator-auth.ts"
+import { ensureOperator, login, logout, verifySession, SESSION_TTL_SECONDS, changePassword, mustChangePassword, guardCheck, guardFail, guardClear, guardSnapshot } from "./engine/operator-auth.ts"
 import { ipRoutes } from "./routes/ip.ts"
 import { apikeyRoutes } from "./routes/apikey.ts"
 import { modelRoutes } from "./routes/model.ts"
@@ -40,7 +41,7 @@ void syncFromGateway(db).then((r) => {
 // Bring the Cloudflare WARP pool up first: each WireGuard session gets a fresh egress IPv6
 // and a fresh free-tier bucket, so it is the primary unlimited exit source.
 if ((process.env["ULCODE_WARP_POOL"] ?? "1") !== "0") {
-  void ensureWarpTunnels(db, Number(process.env["ULCODE_WARP_SLOTS"] ?? 2)).then((slots) => {
+  void ensureWarpTunnels(db, 2).then((slots) => {
     const up = slots.filter((s) => s.status === "running")
     if (up.length > 0) {
       console.log(`[ulcode] warp pool: ${up.map((s) => `${s.container}->${s.exitIp ?? "?"}`).join(", ")}`)
@@ -54,7 +55,7 @@ if ((process.env["ULCODE_WARP_POOL"] ?? "1") !== "0") {
 // gluetun containers (in the egress Docker network) are a secondary fresh-exit source
 // and a fallback when WARP is unavailable.
 if ((process.env["ULCODE_VPN_POOL"] ?? "1") !== "0" && listOvpnConfigs().length > 0) {
-  void ensureTunnels(db, Number(process.env["ULCODE_VPN_SLOTS"] ?? 2)).then((slots) => {
+  void ensureTunnels(db, 2).then((slots) => {
     const up = slots.filter((s) => s.status === "running")
     if (up.length > 0) {
       console.log(`[ulcode] vpn pool: ${up.map((s) => `${s.container}->${s.exitIp ?? "?"}`).join(", ")}`)
@@ -72,6 +73,17 @@ if ((process.env["ULCODE_AUTOPILOT"] ?? "1") !== "0") {
 }
 
 const app = new Hono()
+
+// Bound JSON body size on every API surface so an oversized payload cannot exhaust memory.
+const MAX_BODY_BYTES = 2 * 1024 * 1024
+app.use(
+  "/api/*",
+  bodyLimit({ maxSize: MAX_BODY_BYTES, onError: (c) => c.json({ ok: false, error: "request body too large" }, 413) }),
+)
+app.use(
+  "/v1/*",
+  bodyLimit({ maxSize: MAX_BODY_BYTES, onError: (c) => c.json({ error: { message: "ulcode: request body too large", type: "invalid_request_error" } }, 413) }),
+)
 
 // ---------- operator auth ----------
 const COOKIE = "ulcode_session"
@@ -106,10 +118,24 @@ function clientIP(req: Request): string | undefined {
   return undefined
 }
 
-/** Source IP for the login guard. Forwarded headers are only trusted when opted in. */
+/** Trusted reverse-proxy peer addresses (comma-separated). Forwarded headers are honoured
+ * only when ULCODE_TRUST_PROXY=1 AND the direct peer is listed here — trusting XFF from any
+ * peer lets an attacker spoof the header to bypass login lockouts. */
+function trustedForwarder(c: Context): boolean {
+  if ((process.env["ULCODE_TRUST_PROXY"] ?? "0") !== "1") return false
+  const peerRaw = clientIP(c.req.raw)
+  if (!peerRaw) return false
+  const peer = peerRaw.startsWith("::ffff:") ? peerRaw.slice(7) : peerRaw
+  const trusted = (process.env["ULCODE_TRUSTED_PROXIES"] ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return trusted.includes(peer) || trusted.includes(peerRaw)
+}
+
+/** Source IP for the login guard. Forwarded headers are only trusted from known proxies. */
 function loginSourceIp(c: Context): string {
-  const trustProxy = (process.env["ULCODE_TRUST_PROXY"] ?? "0") === "1"
-  if (trustProxy) {
+  if (trustedForwarder(c)) {
     const xff = c.req.header("x-forwarded-for")?.split(",")[0]?.trim()
     if (xff) return xff
     const real = c.req.header("x-real-ip")?.trim()
@@ -132,19 +158,32 @@ function sessionToken(c: Context): string | undefined {
 }
 
 function authed(c: Context): boolean {
-  return checkSession(db, sessionToken(c))
+  return verifySession(db, sessionToken(c)).valid
 }
 
-/** Mark the session cookie Secure when the request arrived over HTTPS / a TLS proxy. */
+/** Mark the session cookie Secure when the request arrived over HTTPS / a trusted TLS proxy. */
 function isSecureRequest(c: Context): boolean {
   if ((process.env["ULCODE_COOKIE_SECURE"] ?? "0") === "1") return true
-  const forwardedProto = (c.req.header("x-forwarded-proto") ?? "").split(",")[0]?.trim().toLowerCase()
-  if (forwardedProto) return forwardedProto === "https"
+  if (trustedForwarder(c)) {
+    const forwardedProto = (c.req.header("x-forwarded-proto") ?? "").split(",")[0]?.trim().toLowerCase()
+    if (forwardedProto) return forwardedProto === "https"
+  }
   try {
     return new URL(c.req.url).protocol === "https:"
   } catch {
     return false
   }
+}
+
+/** Re-issue the sliding session cookie with the same TTL as the DB expiry. */
+function issueSessionCookie(c: Context, token: string): void {
+  setCookie(c, COOKIE, token, {
+    httpOnly: true,
+    sameSite: "Lax",
+    path: "/",
+    maxAge: SESSION_TTL_SECONDS,
+    secure: isSecureRequest(c),
+  })
 }
 
 /** Allowed cross-origin callers for /v1. Defaults to localhost (any port). */
@@ -191,15 +230,7 @@ auth.post("/login", async (c) => {
     return c.json({ ok: false, error: res.error }, 401)
   }
   guardClear(db, realIp)
-  if (res.session) {
-    setCookie(c, COOKIE, res.session, {
-      httpOnly: true,
-      sameSite: "Lax",
-      path: "/",
-      maxAge: 12 * 3600,
-      secure: isSecureRequest(c),
-    })
-  }
+  if (res.session) issueSessionCookie(c, res.session)
   return c.json({ ok: true, mustChange: res.mustChange === true, token: res.session })
 })
 auth.post("/logout", (c) => {
@@ -239,7 +270,10 @@ app.route("/api/auth", auth)
 app.use("/api/*", async (c, next) => {
   const p = c.req.path
   if (p === "/api/health" || p.startsWith("/api/auth/")) return next()
-  if (!authed(c)) return c.json({ ok: false, error: "unauthorized — login at the dashboard" }, 401)
+  const token = sessionToken(c)
+  const verdict = verifySession(db, token)
+  if (!verdict.valid) return c.json({ ok: false, error: "unauthorized — login at the dashboard" }, 401)
+  if (verdict.renewed && token && getCookie(c, COOKIE)) issueSessionCookie(c, token)
   if (mustChangePassword(db)) return c.json({ ok: false, error: "password change required before using the API" }, 403)
   return next()
 })

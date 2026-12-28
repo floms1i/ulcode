@@ -12,7 +12,7 @@ import { egressRaw } from "./egress-client.ts"
 import { proxyUrl } from "./validator.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
 import { listProxies, markProxyQuota, clearProxyQuota } from "../db.ts"
-import { GATEWAY_CHAT } from "./models.ts"
+import { GATEWAY_CHAT, probeModelId } from "./models.ts"
 import type { Database } from "bun:sqlite"
 
 export interface SweepOutcome {
@@ -29,8 +29,12 @@ export interface SweepOutcome {
  * here (the validator owns liveness). Returns the winning exits.
  */
 export async function sweepQuota(db: Database, options: { limit?: number; concurrency?: number } = {}): Promise<SweepOutcome> {
-  const candidates = listProxies(db, true, options.limit ?? 100)
-  const concurrency = Math.max(1, options.concurrency ?? 4)
+  const rawLimit = options.limit ?? 100
+  const limit = Math.max(1, Math.min(1000, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 100))
+  const candidates = listProxies(db, true, limit)
+  const rawConcurrency = options.concurrency ?? 4
+  const concurrency = Math.max(1, Math.min(32, Number.isFinite(rawConcurrency) ? Math.floor(rawConcurrency) : 4))
+  const probeModel = probeModelId(db)
   const winners: string[] = []
   let fresh = 0
   let limited = 0
@@ -39,7 +43,7 @@ export async function sweepQuota(db: Database, options: { limit?: number; concur
 
   const probeOne = async (p: (typeof candidates)[number]): Promise<void> => {
     const body = dressRequestBody({
-      model: "big-pickle",
+      model: probeModel,
       messages: [{ role: "user", content: "ping" }],
       max_tokens: 8,
     })
@@ -63,12 +67,11 @@ export async function sweepQuota(db: Database, options: { limit?: number; concur
         markProxyQuota(db, p.ip, p.port, Number.isFinite(ra) && ra > 0 ? ra : null)
         limited++
         await res.body?.cancel().catch(() => {})
-      } else if (res.status === 502 || res.status === 504 || res.status === 0) {
-        dead++
       } else {
-        // other upstream error (403 region, 401 auth, ...) — treat as limited for routing
-        markProxyQuota(db, p.ip, p.port, null)
-        limited++
+        // Any other status (401 auth, 403 region, 5xx gateway error, ...) is not a quota
+        // signal: do not stamp quota_until, just release the response body and count it dead.
+        await res.body?.cancel().catch(() => {})
+        dead++
       }
     } catch {
       dead++

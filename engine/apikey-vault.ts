@@ -4,9 +4,11 @@
  * (marking it unusable) or flag free-tier keys so an exhausted one can be swapped out
  * automatically when a free-limit refusal arrives.
  */
-import { createHash, randomBytes } from "node:crypto"
+import { createHash } from "node:crypto"
 import {
   deleteApiKey,
+  getApiKey,
+  getApiKeyByHash,
   getApiKeySecret,
   insertApiKey,
   listApiKeys,
@@ -35,21 +37,22 @@ export interface AddKeyInput {
 
 /** Register a new key in the vault; starts unlocked unless it is a free-tier key. */
 export function addKey(db: Database, input: AddKeyInput): ApiKeyRow {
+  const keyHash = hashKey(input.key)
+  if (getApiKeyByHash(db, keyHash)) throw new Error("duplicate API key")
   const id = insertApiKey(db, {
     label: input.label,
     provider: input.provider ?? "opencode",
-    keyHash: hashKey(input.key),
+    keyHash,
     keyPreview: preview(input.key),
     secret: input.key,
     freeTier: input.freeTier ?? false,
   })
-  return listApiKeys(db).find((k) => k.id === id) as ApiKeyRow
+  return getApiKey(db, id) as ApiKeyRow
 }
 
 /** Lock or unlock a key by id. */
 export function toggleLock(db: Database, id: number, locked: boolean): boolean {
-  setKeyLock(db, id, locked)
-  return listApiKeys(db).some((k) => k.id === id && (k.locked === 1) === locked)
+  return setKeyLock(db, id, locked)
 }
 
 /** Remove a key from the vault. Returns false when the key does not exist. */
@@ -60,20 +63,6 @@ export function removeKey(db: Database, id: number): boolean {
 /** List all keys, newest state first. */
 export function keys(db: Database): ApiKeyRow[] {
   return listApiKeys(db)
-}
-
-/**
- * Find an unlocked free-tier key for a provider, preferring one that has not been used
- * recently. Returns null when every free key is locked (caller should rotate the exit IP).
- */
-export function findFreeKey(db: Database, provider = "opencode"): ApiKeyRow | null {
-  const free = listApiKeys(db).filter((k) => k.provider === provider && k.free_tier === 1 && k.locked === 0)
-  return free[0] ?? null
-}
-
-/** Mint a throwaway free-tier key marker (for testing the vault without a real secret). */
-export function mintPlaceholder(): string {
-  return `ulcode_${randomBytes(16).toString("hex")}`
 }
 
 /** Recover the raw secret for a stored key, so the autopilot can attach it to requests. */

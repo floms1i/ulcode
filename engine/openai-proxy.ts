@@ -17,7 +17,7 @@
  * calls are dressed as streaming upstream and the SSE chunks are aggregated back into a
  * single JSON response.
  */
-import { egressRaw } from "./egress-client.ts"
+import { egressRaw, EgressWorkerError } from "./egress-client.ts"
 import { proxyUrl } from "./validator.ts"
 import { currentExit, exitIdentity } from "./rotator.ts"
 import { burnVpnExit, pickVpnExit, rotateExit } from "./vpn-pool.ts"
@@ -25,6 +25,7 @@ import { burnWarpExit, pickWarpExit, rotateWarpExit } from "./warp-pool.ts"
 import { pickKey, secret } from "./apikey-vault.ts"
 import { classify } from "./quota-test.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
+import { debugLog } from "./log.ts"
 import { clearProxyQuota, markProxyHostDead, markProxyQuota, type ProxyRow } from "../db.ts"
 import type { Database } from "bun:sqlite"
 
@@ -41,8 +42,6 @@ function openaiError(status: number, message: string, type = "server_error"): Re
 }
 
 export interface ProxyChatOptions {
-  /** Pass the client's own Authorization through when the vault has no key. */
-  clientAuth?: string | null
   provider?: string
   maxAttempts?: number
 }
@@ -79,16 +78,33 @@ export async function proxyCompletions(db: Database, clientBody: unknown, opts: 
   return forward(db, clientBody, opts, "completions")
 }
 
+const MAX_ATTEMPTS = 10
+
+/** Rotate to the next exit, preferring WARP then VPN then the public pool. */
+async function rotateNextExit(
+  db: Database,
+  triedExits: Set<string>,
+): Promise<{ ok: boolean; proxy: ProxyRow | null; message: string }> {
+  const w = await rotateWarpExit(db, triedExits)
+  if (w.ok && w.proxy) return w
+  const v = await rotateExit(db, triedExits)
+  return { ok: v.ok, proxy: v.proxy, message: v.message }
+}
+
 async function forward(db: Database, clientBody: unknown, opts: ProxyChatOptions, mode: ProxyMode): Promise<Response> {
   const url = `${upstreamBase()}/${mode === "chat" ? "chat/completions" : "completions"}`
   const provider = opts.provider ?? "opencode"
-  const maxAttempts = Math.max(1, opts.maxAttempts ?? 6)
+  const rawMax = opts.maxAttempts ?? 6
+  const maxAttempts = Math.max(1, Math.min(MAX_ATTEMPTS, Number.isFinite(rawMax) ? Math.floor(rawMax) : 6))
   const usedKeys = new Set<number>()
   /** Hosts (ip:port) already tried this request — rotation avoids them while the pool lasts. */
   const triedExits = new Set<string>()
   let lastError: Response | null = null
 
-  const obj = (typeof clientBody === "object" && clientBody !== null ? clientBody : {}) as Record<string, unknown>
+  // Work on a shallow copy so server-side injections (reasoning_effort) never mutate the
+  // caller's request object.
+  const source = (typeof clientBody === "object" && clientBody !== null ? clientBody : {}) as Record<string, unknown>
+  const obj: Record<string, unknown> = { ...source }
   const wantsStream = obj["stream"] === true
   const modelId = typeof obj["model"] === "string" ? obj["model"] : ""
 
@@ -125,15 +141,9 @@ async function forward(db: Database, clientBody: unknown, opts: ProxyChatOptions
       triedExits.has(exitIdentity(db, exit)) ||
       (exit.quota_until !== null && exit.quota_until > now)
     ) {
-      // Prefer rolling a WARP session (unlimited fresh IPv6s); fall back to a fresh VPN
-      // tunnel, then the public pool.
-      let rotated = await rotateWarpExit(db, triedExits)
+      const rotated = await rotateNextExit(db, triedExits)
       if (!rotated.ok || rotated.proxy === null) {
-        const r = await rotateExit(db, triedExits)
-        rotated = { ok: r.ok, proxy: r.proxy, message: r.message }
-      }
-      if (!rotated.ok || rotated.proxy === null) {
-        return openaiError(503, "ulcode: no alive exits to route through. Let the autopilot scrape/validate.")
+        return lastError ?? openaiError(503, "ulcode: no alive exits to route through. Let the autopilot scrape/validate.")
       }
       exit = rotated.proxy
     }
@@ -142,15 +152,13 @@ async function forward(db: Database, clientBody: unknown, opts: ProxyChatOptions
     if (triedExits.has(exitIdentity(db, exit))) {
       return lastError ?? openaiError(429, "ulcode: every alive exit hit the free-tier limit")
     }
-    triedExits.add(exitIdentity(db, exit))
 
-    // Attach a vault key (skipping depleted ones); fall back to the client's own auth, then
-    // to the CLI's own anonymous credential (`Bearer public`) — that is what the real
-    // opencode binary sends on the free tier.
+    // Attach a vault key (skipping depleted ones); fall back to the CLI's own anonymous
+    // credential (`Bearer public`) — that is what the real opencode binary sends on the
+    // free tier. Never forward the client's ulcode access token upstream.
     const key = pickKey(db, provider, usedKeys)
     const keySecret = key ? secret(db, key.id) : null
-    const clientAuth = opts.clientAuth && /^Bearer\s+(public|anonymous)\s*$/i.test(opts.clientAuth) ? opts.clientAuth : null
-    const auth = keySecret ? `Bearer ${keySecret}` : clientAuth ?? "Bearer public"
+    const auth = keySecret ? `Bearer ${keySecret}` : "Bearer public"
     // Fresh session id per attempt: the free bucket is keyed to the exit IP, but the CLI
     // fingerprint still requires a well-formed session id, and a new one keeps session-scoped
     // state from leaking between attempts. Headers mimic the real CLI (UA + session aliases).
@@ -158,11 +166,8 @@ async function forward(db: Database, clientBody: unknown, opts: ProxyChatOptions
     const headers = harnessHeaders(sessionId, { "Content-Type": "application/json" })
     if (auth) headers["Authorization"] = auth
 
-    // Streaming responses stay open for minutes, so the worker's timeout only bounds
-    // connect+headers (it clears its abort timer as soon as headers arrive); 15s keeps a
-    // hung proxy from eating the whole request budget while still allowing slow exits.
     const attemptStarted = Date.now()
-    console.log(
+    debugLog(
       `[ulcode] /v1 ${mode} attempt ${attempt}/${maxAttempts}: exit=${exit.ip}:${exit.port} key=${key ? key.id : "none"} stream=${wantsStream} sid=${sessionId.slice(0, 18)}`,
     )
 
@@ -177,14 +182,18 @@ async function forward(db: Database, clientBody: unknown, opts: ProxyChatOptions
         timeoutMs: 15_000,
       })
     } catch (err) {
+      // Worker-level error (auth/config): the exit itself is fine — do not poison the pool.
+      if (err instanceof EgressWorkerError) {
+        return openaiError(502, `ulcode: egress worker error: ${err.message}`)
+      }
       // Transport failure: this exit is dead. Mark it, rotate, retry.
       markProxyHostDead(db, exit.ip, exit.port)
       triedExits.add(exitIdentity(db, exit))
-      const r = await rotateExit(db, triedExits)
-      if (!r.ok || r.proxy === null) return openaiError(503, `ulcode: exit failed and none remain: ${String(err)}`)
+      const r = await rotateNextExit(db, triedExits)
+      if (!r.ok || r.proxy === null) return lastError ?? openaiError(503, `ulcode: exit failed and none remain: ${String(err)}`)
       continue
     }
-    console.log(`[ulcode] /v1 ${mode} attempt ${attempt}: exit=${exit.ip}:${exit.port} -> HTTP ${res.status} in ${Date.now() - attemptStarted}ms`)
+    debugLog(`[ulcode] /v1 ${mode} attempt ${attempt}: exit=${exit.ip}:${exit.port} -> HTTP ${res.status} in ${Date.now() - attemptStarted}ms`)
 
     // Success: this exit's free-tier bucket is live — clear any stale quota stamp, then hand
     // the upstream response straight back. If the client asked for JSON but the gate forced
@@ -195,17 +204,12 @@ async function forward(db: Database, clientBody: unknown, opts: ProxyChatOptions
       return mode === "chat" ? aggregateSseToJson(res, obj) : aggregateCompletionSseToJson(res, obj)
     }
 
-    // Worker-level transport failure (dead proxy / connect timeout) arrives as a 5xx JSON
-    // envelope instead of an upstream response: this exit is unusable right now. Mark it
-    // dead, rotate to a fresh one, and retry.
+    // Upstream gateway error (502/504) passed through from the target server: the exit is
+    // healthy (a dead proxy would surface as a worker/transport error), so pass it through
+    // instead of marking the exit dead.
     if (res.status === 502 || res.status === 504) {
       const text = await res.text().catch(() => "")
-      markProxyHostDead(db, exit.ip, exit.port)
-      triedExits.add(exitIdentity(db, exit))
-      lastError = openaiError(502, `ulcode: exit ${exit.ip} failed: ${text.slice(0, 160)}`)
-      const r = await rotateExit(db, triedExits)
-      if (!r.ok || r.proxy === null) return lastError
-      continue
+      return rebuild(text, res)
     }
 
     // Failure: read the body to classify, then rotate IP/key/session and retry where it helps.
@@ -228,7 +232,7 @@ async function forward(db: Database, clientBody: unknown, opts: ProxyChatOptions
       continue
     }
     if (quota === "auth" && key) {
-      // Bad credential: drop this key, try the next (no IP change needed).
+      // Bad credential: drop this key and try the next on the SAME exit (no IP change).
       usedKeys.add(key.id)
       lastError = rebuild(text, res)
       continue
@@ -285,7 +289,12 @@ interface ChatChunk {
  * Accumulates content, reasoning/reasoning_content, and streamed tool_calls (by index).
  */
 async function aggregateSseToJson(res: Response, requestBody: Record<string, unknown>): Promise<Response> {
-  const text = await res.text().catch(() => "")
+  let text: string
+  try {
+    text = await res.text()
+  } catch (err) {
+    return openaiError(502, `ulcode: upstream stream failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
   const jsonPassthrough = passthroughJson(text)
   if (jsonPassthrough) return jsonPassthrough
 
@@ -355,7 +364,6 @@ async function aggregateSseToJson(res: Response, requestBody: Record<string, unk
     message["tool_calls"] = [...toolCalls.entries()]
       .sort((a, b) => a[0] - b[0])
       .map(([index, tc]) => ({
-        index,
         id: tc.id ?? `call_${index}`,
         type: tc.type,
         function: tc.function,
@@ -374,7 +382,12 @@ async function aggregateSseToJson(res: Response, requestBody: Record<string, unk
 
 /** Aggregate a legacy text-completion SSE stream into one `text_completion` JSON body. */
 async function aggregateCompletionSseToJson(res: Response, requestBody: Record<string, unknown>): Promise<Response> {
-  const text = await res.text().catch(() => "")
+  let text: string
+  try {
+    text = await res.text()
+  } catch (err) {
+    return openaiError(502, `ulcode: upstream stream failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
   const jsonPassthrough = passthroughJson(text)
   if (jsonPassthrough) return jsonPassthrough
 
@@ -435,19 +448,21 @@ function passthroughJson(text: string): Response | null {
   }
 }
 
-/** Rebuild a fresh Response from already-read text (the original body is consumed). */
+/** Rebuild a fresh Response from already-read text (the original body is consumed),
+ * preserving important upstream headers such as retry-after. */
 function rebuild(text: string, res: Response): Response {
-  return new Response(text, {
-    status: res.status,
-    headers: { "content-type": res.headers.get("content-type") ?? "application/json" },
-  })
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  if (!headers.has("content-type")) headers.set("content-type", "application/json")
+  return new Response(text, { status: res.status, headers })
 }
 
 /**
  * Forward GET /v1/models to the upstream gateway (no rotation needed — it is not quota-bound).
  * Falls back to an OpenAI-shaped list built from the synced catalog if the gateway is down.
  */
-export async function proxyModels(db: Database, fallback: { id: string; name: string }[]): Promise<Response> {
+export async function proxyModels(fallback: { id: string; name: string }[]): Promise<Response> {
   try {
     const res = await egressRaw({ url: `${upstreamBase()}/models`, method: "GET", timeoutMs: 20_000 })
     if (res.status === 200) return res

@@ -19,6 +19,14 @@ const GATEWAY_CHAT = process.env["ULCODE_GATEWAY_CHAT"] ?? "https://opencode.ai/
 
 export { GATEWAY_CHAT }
 
+/** Model used for quota/chat probes: first enabled catalog model, env override, or fallback. */
+export function probeModelId(db: Database): string {
+  const row = db
+    .query(`SELECT model_id FROM models WHERE provider_id = 'opencode' AND enabled = 1 ORDER BY (free = 1) DESC, id ASC LIMIT 1`)
+    .get() as { model_id: string } | undefined
+  return row?.model_id ?? process.env["ULCODE_PROBE_MODEL"] ?? "big-pickle"
+}
+
 interface GatewayModel {
   id?: string
   name?: string
@@ -93,29 +101,34 @@ export async function syncFromGateway(db: Database): Promise<{ synced: number; f
     if (!res.ok) return { synced: 0, free: 0, error: `HTTP ${res.status}` }
     const data = JSON.parse(res.body) as { data?: GatewayModel[] }
     const list = Array.isArray(data.data) ? data.data : []
+    // An empty 200 catalog is treated as a transient gateway failure: never wipe the
+    // existing catalog based on it.
+    if (list.length === 0) return { synced: 0, free: 0, error: "gateway returned an empty model catalog" }
     let synced = 0
     let free = 0
     const seen = new Set<string>()
-    for (const m of list) {
-      if (!m.id || typeof m.id !== "string") continue
-      // Only chat models are routable for inference; skip image/embedding entries.
-      if (m.type && m.type !== "chat") continue
-      const inPrice = m.cost?.text?.input?.price ?? numOrUndefined(m.pricing?.prompt)
-      const outPrice = m.cost?.text?.output?.price ?? numOrUndefined(m.pricing?.completion)
-      const isFree = inPrice === 0 && outPrice === 0
-      upsertModel(db, {
-        providerId: "opencode",
-        modelId: m.id,
-        name: m.name ?? m.id,
-        free: isFree,
-        context: m.limit?.context ?? m.context_length,
-        costInput: inPrice,
-        costOutput: outPrice,
-      })
-      seen.add(m.id)
-      synced++
-      if (isFree) free++
-    }
+    db.transaction(() => {
+      for (const m of list) {
+        if (!m.id || typeof m.id !== "string") continue
+        // Only chat models are routable for inference; skip image/embedding entries.
+        if (m.type && m.type !== "chat") continue
+        const inPrice = m.cost?.text?.input?.price ?? numOrUndefined(m.pricing?.prompt)
+        const outPrice = m.cost?.text?.output?.price ?? numOrUndefined(m.pricing?.completion)
+        const isFree = inPrice === 0 && outPrice === 0
+        upsertModel(db, {
+          providerId: "opencode",
+          modelId: m.id,
+          name: m.name ?? m.id,
+          free: isFree,
+          context: m.limit?.context ?? m.context_length,
+          costInput: inPrice,
+          costOutput: outPrice,
+        })
+        seen.add(m.id)
+        synced++
+        if (isFree) free++
+      }
+    })()
     pruneModels(db, "opencode", seen)
     return { synced, free }
   } catch (err) {

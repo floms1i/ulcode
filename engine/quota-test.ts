@@ -13,6 +13,9 @@
 import { egress } from "./egress-client.ts"
 import { GATEWAY_CHAT } from "./models.ts"
 import { listModels, setModelQuota } from "../db.ts"
+import { currentExit } from "./rotator.ts"
+import { rotateExit } from "./vpn-pool.ts"
+import { proxyUrl } from "./validator.ts"
 import { mintSessionId, harnessHeaders, dressRequestBody } from "./harness.ts"
 import type { Database } from "bun:sqlite"
 
@@ -48,11 +51,35 @@ export function classify(status: number, body: string | null | undefined): Quota
   return "unknown"
 }
 
-/** Send one probe for `modelId` and return the quota state (without persisting). */
-export async function probe(modelId: string, timeoutMs = 15_000): Promise<{ state: QuotaState; status: number; detail: string }> {
+export interface ProbeOptions {
+  timeoutMs?: number
+  db?: Database
+  /** Explicit proxy URL; otherwise resolved from the db's live/rotated exit. */
+  proxy?: string
+}
+
+/** Send one probe for `modelId` and return the quota state (without persisting). Routes the
+ * probe through the live exit (rotating one in when none is live) so probes aren't all tied
+ * to the default egress. */
+export async function probe(
+  modelId: string,
+  timeoutOrOptions: number | ProbeOptions = {},
+): Promise<{ state: QuotaState; status: number; detail: string }> {
+  const opts: ProbeOptions = typeof timeoutOrOptions === "number" ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions
+  const timeoutMs = opts.timeoutMs ?? 15_000
+  let proxy = opts.proxy
+  if (!proxy && opts.db) {
+    let exit = currentExit(opts.db)
+    if (!exit || exit.alive !== 1) {
+      const r = await rotateExit(opts.db, new Set())
+      exit = r.proxy
+    }
+    if (exit) proxy = proxyUrl(exit)
+  }
   const res = await egress({
     url: GATEWAY_CHAT,
     method: "POST",
+    ...(proxy ? { proxy } : {}),
     // A fresh, well-formed session id + CLI fingerprint is what earns a free-tier bucket;
     // a bare anonymous request always lands in the depleted IP bucket.
     headers: harnessHeaders(mintSessionId(), { "Content-Type": "application/json" }),
@@ -79,7 +106,7 @@ export async function probe(modelId: string, timeoutMs = 15_000): Promise<{ stat
 
 /** Test one model and persist its quota state. */
 export async function testModel(db: Database, modelId: string): Promise<{ modelId: string; state: QuotaState; detail: string }> {
-  const result = await probe(modelId)
+  const result = await probe(modelId, { db })
   setModelQuota(db, "opencode", modelId, result.state)
   return { modelId, ...result }
 }
@@ -104,7 +131,7 @@ export async function testAll(
       const m = candidates[index]
       if (m === undefined) continue
       try {
-        const result = await probe(m.model_id)
+        const result = await probe(m.model_id, { db })
         setModelQuota(db, "opencode", m.model_id, result.state)
         tally[result.state]++
         tested++

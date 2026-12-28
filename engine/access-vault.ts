@@ -34,7 +34,44 @@ export function mintAccessToken(db: Database, label = "coding cli"): { token: st
   return { token, row: toView(row) }
 }
 
-/** Resolve an Authorization header value to a live token row (and bump usage counters). */
+// Usage counters are buffered in memory and flushed periodically so the hot /v1 path does
+// not write SQLite on every request.
+interface PendingUsage {
+  requests: number
+  lastUsed: string
+}
+const pendingUsage = new WeakMap<Database, Map<number, PendingUsage>>()
+const pendingDbs = new Set<Database>()
+let flushTimer: ReturnType<typeof setInterval> | null = null
+
+function pendingFor(db: Database): Map<number, PendingUsage> {
+  let m = pendingUsage.get(db)
+  if (!m) {
+    m = new Map()
+    pendingUsage.set(db, m)
+  }
+  if (!flushTimer) {
+    flushTimer = setInterval(() => {
+      for (const dbRef of pendingDbs) flushAccessCounters(dbRef)
+    }, 5_000)
+    ;(flushTimer as { unref?: () => void }).unref?.()
+  }
+  pendingDbs.add(db)
+  return m
+}
+
+/** Flush buffered request counters for one database into SQLite. */
+export function flushAccessCounters(db: Database): void {
+  const m = pendingUsage.get(db)
+  if (!m || m.size === 0) return
+  const stmt = db.query(`UPDATE access_tokens SET last_used = datetime('now'), requests = requests + ? WHERE id = ?`)
+  db.transaction(() => {
+    for (const [id, p] of m) stmt.run(p.requests, id)
+  })()
+  m.clear()
+}
+
+/** Resolve an Authorization header value to a live token row (usage counter buffered). */
 export function resolveAccessToken(db: Database, auth: string | null | undefined): AccessToken | null {
   if (!auth) return null
   const m = /^Bearer\s+(.+)$/i.exec(auth.trim())
@@ -44,8 +81,15 @@ export function resolveAccessToken(db: Database, auth: string | null | undefined
     | Record<string, unknown>
     | undefined
   if (!row) return null
-  db.query(`UPDATE access_tokens SET last_used = datetime('now'), requests = requests + 1 WHERE id = ?`).run(Number(row["id"]))
-  return toView(row)
+  const id = Number(row["id"])
+  const pending = pendingFor(db)
+  const cur = pending.get(id) ?? { requests: 0, lastUsed: new Date().toISOString() }
+  cur.requests++
+  cur.lastUsed = new Date().toISOString()
+  pending.set(id, cur)
+  const view = toView(row)
+  view.requests += cur.requests
+  return view
 }
 
 /** Revoke (disable) or re-enable a token by id. */
@@ -62,6 +106,7 @@ export function removeAccessToken(db: Database, id: number): boolean {
 
 /** List tokens for the dashboard (never includes the plaintext). */
 export function listAccessTokens(db: Database): AccessToken[] {
+  flushAccessCounters(db)
   return (db.query(`SELECT * FROM access_tokens ORDER BY id DESC`).all() as Record<string, unknown>[]).map(toView)
 }
 

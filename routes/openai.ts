@@ -10,6 +10,20 @@ import { resolveAccessToken, listAccessTokens, mintAccessToken, setTokenRevoked,
 import { jsonObject } from "./body.ts"
 import type { Database } from "bun:sqlite"
 
+function bearerFrom(c: { req: { header: (name: string) => string | undefined } }): string | null {
+  const auth = c.req.header("authorization")
+  if (auth) return auth
+  const xKey = c.req.header("x-api-key")?.trim()
+  return xKey ? `Bearer ${xKey}` : null
+}
+
+function clampAttempts(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return undefined
+  return Math.max(1, Math.min(10, Math.floor(n)))
+}
+
 export function openaiRoutes(db: Database): Hono {
   const app = new Hono()
 
@@ -40,7 +54,7 @@ export function openaiRoutes(db: Database): Hono {
 
   // GET /v1/models — live upstream list, with a catalog-built fallback. Requires a token.
   app.get("/models", (c) => {
-    const token = resolveAccessToken(db, c.req.header("authorization"))
+    const token = resolveAccessToken(db, bearerFrom(c))
     if (!token) {
       return c.json(
         {
@@ -54,12 +68,12 @@ export function openaiRoutes(db: Database): Hono {
       )
     }
     const fallback = models(db, { enabledOnly: true }).map((m) => ({ id: m.model_id, name: m.name }))
-    return proxyModels(db, fallback)
+    return proxyModels(fallback)
   })
 
   // POST /v1/chat/completions — forward with auto IP/key rotation on limit.
   app.post("/chat/completions", async (c) => {
-    const token = resolveAccessToken(db, c.req.header("authorization"))
+    const token = resolveAccessToken(db, bearerFrom(c))
     if (!token) {
       return c.json(
         {
@@ -78,18 +92,14 @@ export function openaiRoutes(db: Database): Hono {
     } catch {
       return c.json({ error: { message: "ulcode: invalid JSON body", type: "invalid_request_error" } }, 400)
     }
-    const clientAuth = c.req.header("authorization") ?? null
-    const maxAttemptsHeader = c.req.header("x-ulcode-max-attempts")
-    const maxAttempts = maxAttemptsHeader ? Number(maxAttemptsHeader) : undefined
     return proxyChat(db, body, {
-      clientAuth,
-      maxAttempts: Number.isFinite(maxAttempts) ? maxAttempts : undefined,
+      maxAttempts: clampAttempts(c.req.header("x-ulcode-max-attempts")),
     })
   })
 
   // POST /v1/completions — legacy completions path, forwarded the same way.
   app.post("/completions", async (c) => {
-    const token = resolveAccessToken(db, c.req.header("authorization"))
+    const token = resolveAccessToken(db, bearerFrom(c))
     if (!token) {
       return c.json(
         {
@@ -108,11 +118,8 @@ export function openaiRoutes(db: Database): Hono {
     } catch {
       return c.json({ error: { message: "ulcode: invalid JSON body", type: "invalid_request_error" } }, 400)
     }
-    const maxAttemptsHeader = c.req.header("x-ulcode-max-attempts")
-    const maxAttempts = maxAttemptsHeader ? Number(maxAttemptsHeader) : undefined
     return proxyCompletions(db, body, {
-      clientAuth: c.req.header("authorization") ?? null,
-      maxAttempts: Number.isFinite(maxAttempts) ? maxAttempts : undefined,
+      maxAttempts: clampAttempts(c.req.header("x-ulcode-max-attempts")),
     })
   })
 

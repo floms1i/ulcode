@@ -349,10 +349,14 @@ bears; when every key is depleted it falls back to anonymous (IP-only) bypass.
 | `ULCODE_VPN_SLOTS` | `4` (pool boots `2`) | max VPN tunnel slots |
 | `ULCODE_OVPN_DIR` | `./ovpn` (project root) | verified `.ovpn` config directory |
 | `ULCODE_OVPN_AUTO_DIR` | `./ovpn-auto` (project root) | auto-replenished VPN Gate configs |
+| `ULCODE_OVPN_AUTO_MAX` | `200` | cap on auto-replenished configs kept on disk |
+| `ULCODE_SECRET_KEY` | random per process | key material for AES-GCM encryption of vault API keys |
 | `ULCODE_OVPN_HOST_DIR` | `./ovpn` | host directory mounted at `/app/ovpn` by Compose |
 | `ULCODE_OVPN_AUTO_HOST_DIR` | `./ovpn-auto` | host directory mounted at `/app/ovpn-auto` by Compose |
 | `ULCODE_VPNGATE_COUNTRIES` | `JP,KR,TH,VN,ID,SG,TW,US` | preferred VPN Gate countries (in order) |
 | `ULCODE_DOCKER_NETWORK` | `ulcode_ulcode-net` | Docker network shared with the egress worker |
+| `ULCODE_TRUST_PROXY` | `0` | honour forwarded headers from peers listed in `ULCODE_TRUSTED_PROXIES` |
+| `ULCODE_TRUSTED_PROXIES` | unset | comma-separated reverse-proxy peer IPs allowed to supply `X-Forwarded-*` |
 | `EGRESS_PORT` |  `28090` | worker port (inside Docker) |
 | `EGRESS_HOST` | `0.0.0.0` with token, else `127.0.0.1` | worker bind address |
 

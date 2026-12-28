@@ -25,13 +25,17 @@ export function apikeyRoutes(db: Database): Hono {
     if (typeof body["key"] !== "string" || !body["key"]) {
       return c.json({ ok: false, error: "key is required" }, 400)
     }
-    const row = addKey(db, {
-      label: typeof body["label"] === "string" ? body["label"] : "ulcode key",
-      provider: typeof body["provider"] === "string" ? body["provider"] : "opencode",
-      key: body["key"],
-      freeTier: body["freeTier"] === true,
-    })
-    return c.json({ ok: true, key: publicKey(row) }, 201)
+    try {
+      const row = addKey(db, {
+        label: typeof body["label"] === "string" ? body["label"] : "ulcode key",
+        provider: typeof body["provider"] === "string" ? body["provider"] : "opencode",
+        key: body["key"],
+        freeTier: body["freeTier"] === true,
+      })
+      return c.json({ ok: true, key: publicKey(row) }, 201)
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 409)
+    }
   })
 
   // POST /api/keys/:id/lock — lock or unlock a key.

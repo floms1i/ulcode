@@ -5,6 +5,7 @@
  * so state survives restarts and the dashboard always sees the same truth.
  */
 import { Database } from "bun:sqlite"
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto"
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import { projectPath } from "./paths.ts"
@@ -70,21 +71,35 @@ export interface RotationRow {
 
 const DB_PATH = projectPath("ULCODE_DB", "ulcode.sqlite")
 
-// Lightweight at-rest obfuscation for stored API secrets (XOR + base64). Not cryptography —
-// it keeps the raw key out of casual file inspection while staying trivially reversible for use.
-const OBFUSCATION_KEY = "ulcode-egress"
+// At-rest encryption for stored API secrets (AES-256-GCM). The key comes from
+// ULCODE_SECRET_KEY (hashed to 32 bytes) when configured; otherwise a random per-process key
+// is used so secrets are never protected by a hardcoded constant. Legacy XOR rows (no v2:
+// prefix) remain readable for migration.
+const LEGACY_XOR_KEY = Buffer.from("ulcode-egress", "utf8")
+const SECRET_KEY: Buffer = process.env["ULCODE_SECRET_KEY"]
+  ? createHash("sha256").update(process.env["ULCODE_SECRET_KEY"]).digest()
+  : randomBytes(32)
+const SECRET_PREFIX = "v2:"
+
 function obfuscate(plain: string): string {
-  const key = Buffer.from(OBFUSCATION_KEY, "utf8")
-  const buf = Buffer.from(plain, "utf8")
-  const out = Buffer.alloc(buf.length)
-  for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ key[i % key.length]
-  return out.toString("base64")
+  const iv = randomBytes(12)
+  const cipher = createCipheriv("aes-256-gcm", SECRET_KEY, iv)
+  const ct = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()])
+  const tag = cipher.getAuthTag()
+  return `${SECRET_PREFIX}${iv.toString("base64")}:${tag.toString("base64")}:${ct.toString("base64")}`
 }
 function deobfuscate(stored: string): string {
-  const key = Buffer.from(OBFUSCATION_KEY, "utf8")
+  if (stored.startsWith(SECRET_PREFIX)) {
+    const [ivB64, tagB64, ctB64] = stored.slice(SECRET_PREFIX.length).split(":")
+    if (!ivB64 || !tagB64 || !ctB64) throw new Error("corrupt encrypted secret")
+    const decipher = createDecipheriv("aes-256-gcm", SECRET_KEY, Buffer.from(ivB64, "base64"))
+    decipher.setAuthTag(Buffer.from(tagB64, "base64"))
+    return Buffer.concat([decipher.update(Buffer.from(ctB64, "base64")), decipher.final()]).toString("utf8")
+  }
+  // Legacy XOR obfuscation (pre-v2 rows).
   const buf = Buffer.from(stored, "base64")
   const out = Buffer.alloc(buf.length)
-  for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ key[i % key.length]
+  for (let i = 0; i < buf.length; i++) out[i] = buf[i]! ^ LEGACY_XOR_KEY[i % LEGACY_XOR_KEY.length]!
   return out.toString("utf8")
 }
 
@@ -229,7 +244,16 @@ export function migrate(db: Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_proxies_alive ON proxies(alive);
     CREATE INDEX IF NOT EXISTS idx_proxies_latency ON proxies(latency_ms);
+    CREATE INDEX IF NOT EXISTS idx_proxies_source_alive ON proxies(source, alive);
+    CREATE INDEX IF NOT EXISTS idx_burned_until ON burned_ips(until);
+    CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
   `)
+  // API keys must be unique by hash; tolerate pre-existing duplicate rows on upgrade.
+  try {
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_apikeys_key_hash ON apikeys(key_hash)")
+  } catch {
+    /* legacy DB contains duplicate key hashes — leave without the unique index */
+  }
   // Ensure the singleton rotation row exists.
   db.query("INSERT OR IGNORE INTO rotation_state (id) VALUES (1)").run()
   // Add columns introduced after the first release to databases that already exist.
@@ -317,6 +341,11 @@ export function clearProxyQuota(db: Database, ip: string, port: number): void {
  * first. This is what makes rotation actually find a usable bucket instead of bouncing
  * between the lowest-latency (already drained) exits.
  */
+function clampLimit(limit: number, fallback = 500, max = 1000): number {
+  if (!Number.isFinite(limit)) return fallback
+  return Math.max(1, Math.min(max, Math.floor(limit)))
+}
+
 export function listProxies(db: Database, onlyAlive = false, limit = 500): ProxyRow[] {
   const where = onlyAlive ? "WHERE alive = 1" : ""
   const now = Date.now()
@@ -327,7 +356,7 @@ export function listProxies(db: Database, onlyAlive = false, limit = 500): Proxy
                 (latency_ms IS NULL), latency_ms ASC, id ASC
        LIMIT ?`,
     )
-    .all(now, limit) as ProxyRow[]
+    .all(now, clampLimit(limit)) as ProxyRow[]
 }
 
 /** Total number of proxies (optionally alive only), without a list limit. */
@@ -350,7 +379,7 @@ export function listProxiesToValidate(db: Database, onlyAlive: boolean, limit: n
        ORDER BY (last_checked IS NOT NULL) ASC, last_checked ASC, id ASC
        LIMIT ?`,
     )
-    .all(limit) as ProxyRow[]
+    .all(clampLimit(limit, 500)) as ProxyRow[]
 }
 
 /** Fetch one proxy by id. */
@@ -434,8 +463,16 @@ export function getApiKeySecret(db: Database, id: number): string | null {
   return deobfuscate(row.secret)
 }
 
-export function setKeyLock(db: Database, id: number, locked: boolean): void {
-  db.query("UPDATE apikeys SET locked = ?, updated_at = datetime('now') WHERE id = ?").run(locked ? 1 : 0, id)
+export function getApiKey(db: Database, id: number): ApiKeyRow | null {
+  return (db.query("SELECT * FROM apikeys WHERE id = ?").get(id) as ApiKeyRow | null) ?? null
+}
+
+export function getApiKeyByHash(db: Database, keyHash: string): ApiKeyRow | null {
+  return (db.query("SELECT * FROM apikeys WHERE key_hash = ? LIMIT 1").get(keyHash) as ApiKeyRow | null) ?? null
+}
+
+export function setKeyLock(db: Database, id: number, locked: boolean): boolean {
+  return db.query("UPDATE apikeys SET locked = ?, updated_at = datetime('now') WHERE id = ?").run(locked ? 1 : 0, id).changes > 0
 }
 
 export function deleteApiKey(db: Database, id: number): boolean {
@@ -454,12 +491,14 @@ export function pruneModels(db: Database, providerId: string, keepIds: ReadonlyS
   const rows = db.query(`SELECT model_id FROM models WHERE provider_id = ?`).all(providerId) as { model_id: string }[]
   const del = db.query(`DELETE FROM models WHERE provider_id = ? AND model_id = ?`)
   let removed = 0
-  for (const r of rows) {
-    if (!keepIds.has(r.model_id)) {
-      del.run(providerId, r.model_id)
-      removed++
+  db.transaction(() => {
+    for (const r of rows) {
+      if (!keepIds.has(r.model_id)) {
+        del.run(providerId, r.model_id)
+        removed++
+      }
     }
-  }
+  })()
   return removed
 }
 
@@ -517,13 +556,6 @@ export function setModelEffort(db: Database, providerId: string, modelId: string
     modelId,
   )
   return r.changes > 0
-}
-
-/** Count models by quota state, for dashboard summary. */
-export function quotaSummary(db: Database): { ok: number; limited: number; unavailable: number; auth: number; unknown: number } {
-  const rows = db.query("SELECT quota_state FROM models").all() as { quota_state: string }[]
-  const count = (s: string) => rows.filter((r) => (r.quota_state ?? "unknown") === s).length
-  return { ok: count("ok"), limited: count("limited"), unavailable: count("unavailable"), auth: count("auth"), unknown: count("unknown") + rows.filter((r) => !r.quota_state).length }
 }
 
 // Allow `bun run db.ts --migrate` to create/upgrade the database schema.

@@ -1,5 +1,5 @@
 /** ulcode/web/components/ui.tsx — shared building blocks (9router-flavored). */
-import { useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { IconCopy, IconCheck, IconX } from "../icons.tsx"
 
 export function Card({ children, className = "" }: { children: ReactNode; className?: string }) {
@@ -124,6 +124,12 @@ export function Toast({ message, tone }: { message: string; tone: "info" | "erro
 
 export function CopyRow({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current)
+    }
+  }, [])
   return (
     <button
       className="flex w-full items-center justify-between gap-3 rounded-[10px] px-3.5 py-2.5 text-left transition-colors"
@@ -133,7 +139,8 @@ export function CopyRow({ text }: { text: string }) {
           if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable")
           await navigator.clipboard.writeText(text)
           setCopied(true)
-          setTimeout(() => setCopied(false), 1400)
+          if (timerRef.current) clearTimeout(timerRef.current)
+          timerRef.current = setTimeout(() => setCopied(false), 1400)
         } catch {
           setCopied(false)
         }

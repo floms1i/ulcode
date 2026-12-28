@@ -38,11 +38,16 @@ export function autopilotRoutes(db: Database): Hono {
     if (typeof body["model"] !== "string" || !body["model"]) {
       return c.json({ ok: false, error: "model is required" }, 400)
     }
+    const rawAttempts = body["maxAttempts"]
+    const maxAttempts =
+      typeof rawAttempts === "number" && Number.isFinite(rawAttempts)
+        ? Math.max(1, Math.min(10, Math.floor(rawAttempts)))
+        : undefined
     const result = await smartChat(db, {
       model: body["model"],
       provider: typeof body["provider"] === "string" ? body["provider"] : "opencode",
       apiKey: typeof body["apiKey"] === "string" ? body["apiKey"] : undefined,
-      maxAttempts: typeof body["maxAttempts"] === "number" ? body["maxAttempts"] : undefined,
+      maxAttempts,
       prompt: typeof body["prompt"] === "string" ? body["prompt"] : undefined,
     })
     return c.json({ ...result })
